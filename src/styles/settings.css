@@ -1,0 +1,197 @@
+/* A persistent section index replaces the long undifferentiated form. */
+.nx-settings {
+  height: 100%;
+  display: grid;
+  grid-template-columns: clamp(204px, 22vw, 270px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  margin: 0 auto;
+  max-width: 1290px;
+}
+.nx-settings-rail {
+  display: flex;
+  flex-direction: column;
+  padding: 24px 12px 20px;
+  min-height: 0;
+  gap: 26px;
+}
+.nx-settings-rail header { display: flex; gap: 12px; align-items: center; padding-inline: 4px; }
+.nx-settings-rail header .nx-icon { --h: 40px; background-color: var(--surface); }
+.nx-settings-rail h1 { font-size: 25px; font-weight: 650; letter-spacing: -.7px; }
+.nx-settings-rail nav { display: flex; flex-direction: column; gap: 4px; overflow: hidden auto; padding: 3px; }
+.nx-settings-rail nav button {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 12px;
+  min-height: 44px;
+  border-radius: 15px;
+  padding: 0 13px;
+  font-size: 14px;
+  font-weight: 520;
+  color: var(--text-muted);
+  transition: background var(--state), border-radius .3s var(--shape);
+}
+.nx-settings-rail nav button svg { width: 18px; height: 18px; flex-shrink: 0; }
+.nx-settings-rail nav button:hover { background: var(--surface-2); }
+.nx-settings-rail nav button[aria-current] {
+  border-radius: 30px;
+  background: var(--tonal);
+  color: var(--on-tonal);
+  font-weight: 650;
+}
+.nx-settings-rail > p { margin: auto 0 0 15px; font-size: 12px; color: var(--text-muted); }
+.nx-settings-rail > p span { color: var(--text-faint); margin-left: 4px; }
+.nx-settings-scroll { overflow-y: auto; container-type: inline-size; }
+.nx-settings-content {
+  margin-inline: auto;
+  padding: 16px 18px 42px;
+  max-width: 948px;
+  display: grid;
+  gap: 14px;
+}
+.nx-settings-section {
+  border-radius: 26px;
+  padding: 22px 24px 6px;
+  background: var(--surface);
+  box-shadow: var(--edge);
+  min-width: 0;
+}
+.nx-settings-section:first-child {
+  background: linear-gradient(127deg, color-mix(in srgb, var(--tint) 5%, var(--surface)), var(--surface) 45%);
+}
+.nx-section-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 5px; }
+.nx-section-heading > span {
+  width: 39px;
+  height: 39px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  color: var(--on-tonal);
+  background: var(--tonal);
+}
+.nx-section-heading svg { width: 20px; height: 20px; }
+.nx-section-heading h2 { font-size: 21px; font-weight: 630; letter-spacing: -.45px; }
+.nx-section-content > * { padding-block: 14px; }
+.nx-section-content > * + * { border-top: 1px solid var(--border); }
+.nx-section-content > p { margin-block: 10px; padding: 13px; font-size: 13px; }
+.nx-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 22px;
+}
+.nx-settings-row > div:first-child > p:first-child { font-size: 14px; font-weight: 600; }
+.nx-settings-row > div:first-child > p + p { font-size: 13px; max-width: 68ch; }
+.nx-row-control { max-width: 100%; flex-shrink: 0; }
+.nx-row-control .nx-segmented button > span:last-child { display: inline-flex; align-items: center; gap: 6px; }
+.nx-row-control .nx-segmented button svg { width: 15px; height: 15px; }
+.nx-row-control > button[aria-pressed] { height: 38px; }
+.nx-row-control > button[aria-pressed] .nx-badge { font-size: 12px; border-radius: 5px; }
+.nx-row-control > div.flex, .nx-row-control > form { flex-wrap: wrap; }
+.nx-stat {
+  border-radius: 15px;
+  background: var(--surface-2);
+  padding: 13px 16px;
+  overflow-wrap: anywhere;
+}
+.nx-stat p + p { font-size: 18px; letter-spacing: -.3px; }
+.nx-palettes {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 9px;
+  padding-block: 18px;
+}
+.palette-sample {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border-radius: 17px;
+  padding: 6px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  transition: border-color var(--state), transform .25s var(--shape);
+}
+.palette-sample:hover { border-color: var(--accent); transform: translateY(-2px); }
+.palette-sample[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--accent); border-color: var(--bg); }
+.palette-sample:focus-visible { outline-offset: 4px; }
+.nx-swatches {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 66px;
+  border-radius: 12px;
+  overflow: hidden;
+  isolation: isolate;
+  background: linear-gradient(130deg, var(--surface-3), var(--tonal));
+}
+.nx-swatches > span {
+  width: 42px;
+  height: 42px;
+  max-width: 43%;
+  margin-inline: -6px;
+  border-radius: 50%;
+  background: var(--secondary);
+  transform: translateY(5px);
+}
+.nx-swatches > span:nth-child(2) {
+  background: var(--accent);
+  border-radius: 17px 48% 17px 48%;
+  transform: translateY(-5px) rotate(12deg);
+  z-index: 2;
+}
+.nx-swatches > span:nth-child(3) {
+  transform: translateY(5px) rotate(26deg);
+  background: var(--surface);
+  border-radius: 13px;
+}
+.nx-palette-label {
+  padding: 8px 4px 2px;
+  display: flex;
+  gap: 4px;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.4;
+  font-size: 13px;
+  font-weight: 600;
+}
+.nx-palette-label svg { color: var(--accent); }
+@container (max-width: 748px) {
+  .nx-settings-content { padding-inline: 8px 14px; }
+  .nx-settings-section { padding: 18px 18px 5px; }
+  .nx-palettes { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .nx-swatches { height: 49px; }
+  .nx-swatches > span { height: 32px; width: 32px; }
+  .nx-palette-label { padding-top: 5px; font-size: 12px; }
+  .nx-settings-row { gap: 15px; }
+  .nx-settings-row .nx-segmented button { padding: 0 11px; }
+}
+@container (max-width: 540px) {
+  .nx-settings-content { padding-inline: 9px; }
+  .nx-settings-section { padding: 16px 14px 5px; }
+  .nx-settings-row:not(:has(.nx-switch)) { align-items: flex-start; flex-direction: column; gap: 10px; }
+  .nx-row-control > form { max-width: 100%; }
+  .nx-settings-row .nx-segmented button { padding: 0 9px; font-size: 12px; }
+  .nx-settings-row .nx-segmented button svg { display: none; }
+  .nx-stat { padding: 10px; }
+  .nx-stat p + p { font-size: 14px; }
+}
+@media (max-width: 1060px) {
+  .nx-settings-rail { padding-inline: 9px; }
+  .nx-settings-rail nav button { font-size: 13px; gap: 9px; padding-inline: 10px; white-space: nowrap; }
+}
+@media (max-width: 810px) {
+  .nx-settings { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .nx-settings-rail { padding: 12px 12px 0; gap: 8px; }
+  .nx-settings-rail nav { flex-direction: row; overflow: auto hidden; }
+  .nx-settings-rail nav button { white-space: nowrap; min-height: 37px; font-size: 13px; padding: 0 12px; gap: 8px; }
+  .nx-settings-rail h1 { font-size: 22px; }
+  .nx-settings-rail header .nx-icon { --h: 34px; }
+  .nx-settings-rail > p { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .nx-settings-scroll { scroll-behavior: smooth; }
+}

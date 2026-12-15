@@ -3,6 +3,7 @@
 
 pub mod blob;
 pub mod clipboard;
+pub(crate) mod credentials;
 pub mod crypto;
 pub mod db;
 pub mod platform;

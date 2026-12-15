@@ -1,6 +1,6 @@
 [package]
 name = "nexus-clipboard"
-version = "1.1.0"
+version = "1.1.1"
 description = "Nexus Clipboard — a god-level clipboard manager"
 authors = ["Nexus"]
 license = "AGPL-3.0-only"
@@ -9,7 +9,9 @@ rust-version = "1.80"
 
 [lib]
 name = "nexus_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# The desktop binary and integration tests link Rust directly. Emitting an
+# unused C DLL also makes MinGW auto-export more symbols than PE supports.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -53,7 +55,7 @@ zip = "4.2.0"
 # Windows API bindings are only needed on Windows; keeping them out of the
 # Linux dependency closure keeps Linux builds lean.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Synthesises the Ctrl+V paste keystroke. Only the pure-Rust x11rb backend is

@@ -1,0 +1,254 @@
+/* Small Material controls. State is reflected through native/ARIA attributes
+   so focused and pressed colours don't depend on a mouse-only event. */
+:root {
+  --settle: cubic-bezier(.2, .9, .35, 1);
+  --shape: cubic-bezier(.21, 1.24, .34, 1);
+  --state: 145ms var(--settle);
+  --edge: inset 0 1px 0 color-mix(in srgb, white 5%, transparent);
+}
+
+.nx-button {
+  --h: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--h);
+  padding: 0 14px;
+  gap: 7px;
+  border-radius: 40px;
+  font-size: 13px;
+  font-weight: 615;
+  line-height: 1.2;
+  white-space: nowrap;
+  background: var(--surface-3);
+  color: var(--text);
+  transition: background-color var(--state), color var(--state), filter var(--state),
+    border-radius .25s var(--shape), transform var(--state);
+}
+.nx-button[data-size="xs"] { --h: 28px; padding: 0 10px; gap: 5px; font-size: 12px; }
+.nx-button[data-size="md"] { --h: 40px; padding: 0 19px; font-size: 14px; }
+.nx-button.nx-icon { width: var(--h); padding: 0; flex-shrink: 0; }
+.nx-button svg { flex-shrink: 0; }
+.nx-icon:not([data-size="xs"]) svg { width: 17px; height: 17px; }
+.nx-icon[data-size="xs"] svg { width: 15px; height: 15px; }
+.nx-button[data-tone="ghost"] { background: transparent; color: var(--text-muted); }
+.nx-button[data-tone="subtle"] { background: var(--surface-2); color: var(--text-muted); }
+.nx-button[data-tone="primary"] {
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--edge);
+}
+.nx-button[data-tone="danger"] { background: var(--danger); color: var(--on-danger); }
+.nx-button:not(:disabled):hover { background-color: var(--tonal); color: var(--on-tonal); }
+.nx-button[data-tone="primary"]:not(:disabled):hover {
+  background-color: color-mix(in srgb, var(--accent) 93%, var(--on-accent));
+  color: var(--on-accent);
+}
+.nx-button[data-tone="danger"]:not(:disabled):hover {
+  background-color: color-mix(in srgb, var(--danger) 93%, var(--on-danger));
+  color: var(--on-danger);
+}
+.nx-button:active:not(:disabled), .nx-button[aria-expanded="true"] { border-radius: 11px; }
+.nx-button:active:not(:disabled) { transform: scale(.96); }
+.nx-button:disabled, .nx-switch:disabled { opacity: .52; }
+.nx-input {
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  position: relative;
+  transition: border var(--state), box-shadow var(--state);
+}
+.nx-input > input { min-height: 36px; font-size: 13.5px; }
+.nx-input:hover { border-color: var(--text-faint); }
+.nx-input:focus-within {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.nx-input:focus-within > span:first-child { color: var(--accent); }
+.nx-input > input:focus-visible, .nx-command-search input:focus-visible { outline: none; }
+.nx-key {
+  font-size: 11px;
+  border-radius: 6px;
+  font-weight: 550;
+  min-width: 21px;
+  height: 21px;
+  flex-shrink: 0;
+}
+.nx-badge {
+  max-width: 100%;
+  border-radius: 7px;
+  font-weight: 580;
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 2px 7px;
+  overflow-wrap: anywhere;
+  background: var(--surface-3);
+  color: var(--text-muted);
+}
+
+.nx-tooltip {
+  position: fixed;
+  pointer-events: none;
+  z-index: 10000;
+  max-width: min(280px, 100vw - 16px);
+  padding: 5px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--surface);
+  background: var(--text);
+  overflow-wrap: anywhere;
+}
+.nx-menu {
+  position: fixed;
+  z-index: 9999;
+  overflow: auto;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+.nx-menu button {
+  min-height: 35px;
+  padding: 6px 11px;
+  font-size: 13px;
+  border-radius: 12px;
+  font-weight: 510;
+}
+.nx-menu button:is(:hover, :focus-visible) { background: var(--surface-3); outline-offset: -2px; }
+.nx-menu button[aria-checked="true"] { color: var(--on-tonal); background: var(--tonal); }
+.nx-menu button[aria-checked="true"] > span:last-child { color: inherit; }
+.nx-dialog {
+  position: relative;
+  width: 100%;
+  overscroll-behavior: contain;
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 28px;
+}
+.nx-dialog-heading { padding: 22px 24px 14px; }
+.nx-dialog-heading h2 { font-size: 23px; font-weight: 620; letter-spacing: -.55px; }
+.nx-dialog-heading p { font-size: 13.5px; margin-top: 5px; }
+.nx-dialog-body { padding: 0 24px 8px; }
+.nx-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 22px 20px;
+  flex-wrap: wrap;
+}
+.nx-dialog-actions .nx-button { --h: 38px; padding: 0 20px; }
+.nx-toast { font-size: 13px; padding: 11px 17px; overflow-wrap: anywhere; }
+
+.nx-switch {
+  width: 44px;
+  height: 26px;
+  border-radius: 26px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  border: 2px solid var(--text-faint);
+  background: var(--surface-3);
+  transition: background var(--state), border-color var(--state);
+}
+.nx-switch > span {
+  background: var(--text-faint);
+  width: 14px;
+  height: 14px;
+  transform: translateX(4px);
+  border-radius: 50%;
+  transition: transform .22s var(--shape), background var(--state);
+}
+.nx-switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
+.nx-switch[aria-checked="true"] > span {
+  transform: translateX(22px) scale(1.29);
+  background: var(--on-accent);
+}
+.nx-switch:not(:disabled):hover > span { box-shadow: 0 0 0 6px color-mix(in srgb, var(--text) 9%, transparent); }
+.nx-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  background: var(--surface-2);
+  padding: 3px;
+  border-radius: 21px;
+}
+.nx-segmented button {
+  position: relative;
+  font-size: 13px;
+  font-weight: 550;
+  padding: 0 14px;
+  min-height: 32px;
+  border-radius: 18px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  transition: color var(--state), background var(--state);
+}
+.nx-segmented[data-size="xs"] button { min-height: 28px; padding: 0 9px; font-size: 12px; }
+.nx-segmented button[aria-checked="false"]:hover { background: var(--surface-3); }
+.nx-segmented button[aria-checked="true"] { color: var(--on-tonal); }
+.nx-segment-marker { position: absolute; inset: 0; border-radius: 18px; background: var(--tonal); }
+
+.nx-empty {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: safe center;
+  flex-direction: column;
+  gap: 14px;
+  padding: 24px;
+  overflow-y: auto;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.nx-empty > * { flex-shrink: 0; }
+.nx-empty p:first-child { font-size: 18px; font-weight: 590; letter-spacing: -.35px; }
+.nx-empty p + p { font-size: 13px; max-width: 276px; }
+.nx-empty-art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 78px;
+  height: 78px;
+  border-radius: 32px 48% 32px 48%;
+  background: var(--tonal);
+  color: var(--on-tonal);
+}
+.nx-empty-art > svg { width: 34px; height: 34px; stroke-width: 1.6; }
+
+@media (forced-colors: active) {
+  .nx-button, .nx-switch, .nx-segmented button, .nx-badge,
+  .nx-dialog, .nx-menu, .nx-tooltip { border: 1px solid ButtonText; }
+  .nx-switch > span { forced-color-adjust: none; background: ButtonText !important; }
+  button[aria-pressed="true"], button[aria-checked="true"], [role=option][aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+  }
+}
+
+.nx-command { display: flex; flex-direction: column; max-height: calc(100vh - 52px); }
+.nx-command-search, .nx-command-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 20px;
+  flex-shrink: 0;
+  background: var(--surface-2);
+}
+.nx-command-search input { font-size: 16px; height: 35px; }
+.nx-command-search > svg { color: var(--accent); width: 20px; height: 20px; }
+.nx-command-list { padding: 6px 10px 10px; max-height: min(430px, 61vh); overflow-y: auto; }
+.nx-command-list button { min-height: 39px; gap: 12px; padding: 7px 13px; font-size: 14px; border-radius: 13px; }
+.nx-command-list button > svg { width: 17px; height: 17px; }
+.nx-command-list button[data-active="true"] { background: var(--row-selected); color: var(--on-tonal); }
+.nx-command-list > div > div { font-size: 11.5px; font-weight: 600; padding: 9px 12px 5px; }
+.nx-command-footer { font-size: 12px; color: var(--text-muted); padding-block: 11px; flex-wrap: wrap; }

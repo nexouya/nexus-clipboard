@@ -6,7 +6,7 @@
 //! hash, identical screenshots copied a hundred times occupy one file.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -73,6 +73,26 @@ impl BlobStore {
             return Err(Error::NotFound);
         }
         Ok(fs::read(path)?)
+    }
+
+    /// Read at most `limit` bytes; gallery previews never need an unbounded blob.
+    pub fn get_limited(&self, key: &str, limit: u64) -> Result<Vec<u8>> {
+        let path = self.path_for(key)?;
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Error::NotFound),
+            Err(error) => return Err(error.into()),
+        };
+        let length = file.metadata()?.len();
+        if length > limit {
+            return Err(Error::invalid("image is too large for a gallery preview"));
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(Error::invalid("image is too large for a gallery preview"));
+        }
+        Ok(bytes)
     }
 
     pub fn exists(&self, key: &str) -> bool {
@@ -169,6 +189,16 @@ mod tests {
         let key = store.put(b"hello blob").unwrap();
         assert_eq!(store.get(&key).unwrap(), b"hello blob");
         assert!(store.exists(&key));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn gallery_blob_read_enforces_byte_limit() {
+        let (store, dir) = temp_store();
+        let key = store.put(b"bounded").unwrap();
+        assert_eq!(store.get_limited(&key, 7).unwrap(), b"bounded");
+        assert!(store.get_limited(&key, 6).is_err());
+        assert!(matches!(store.get_limited(&"a".repeat(64), 100), Err(Error::NotFound)));
         fs::remove_dir_all(dir).ok();
     }
 

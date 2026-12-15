@@ -1,0 +1,147 @@
+/* The quick picker is a separate opaque, frameless Tauri window.
+   Its native 780×520 and minimum 560×360 share the same key-first layout. */
+/* The compositor owns the window edge. A second rounded/transparent CSS
+   perimeter exposes the WebView's white backing at fractional Windows DPI. */
+:root[data-window="launcher"],
+:root[data-window="launcher"] body,
+:root[data-window="launcher"] #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--surface);
+  overflow: hidden;
+}
+.nx-picker {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--surface);
+  background-image: linear-gradient(125deg, color-mix(in srgb, var(--accent) 5%, var(--surface)), var(--surface) 43%);
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+}
+.nx-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 15px 9px;
+}
+.nx-quick-bar .nx-brand { pointer-events: none; }
+.nx-quick-bar .nx-brand svg { width: 38px; height: 38px; }
+.nx-quick-bar .nx-button:not([data-size="xs"]) { --h: 36px; }
+.nx-quick-search {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  border-radius: 30px;
+  background: var(--surface-2);
+  padding-inline: 15px 10px;
+  gap: 10px;
+  height: 45px;
+  border: 1px solid transparent;
+  transition: border-color var(--state);
+}
+.nx-quick-search input { font-size: 15px; height: 100%; }
+.nx-quick-search input:focus-visible { outline: 0; }
+.nx-quick-search:focus-within { border-color: color-mix(in srgb, var(--accent) 54%, transparent); }
+.nx-quick-search > svg:first-child { width: 19px; height: 19px; flex-shrink: 0; color: var(--accent); }
+.nx-quick-filters { display: flex; gap: 5px; padding: 3px 15px 12px; overflow: auto hidden; flex-shrink: 0; }
+.nx-quick-filter {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 7px;
+  padding-inline: 13px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 560;
+  border-radius: 12px;
+  transition: background-color var(--state), color var(--state), border-radius .26s var(--shape);
+}
+.nx-quick-filter > svg { width: 15px; height: 15px; }
+.nx-quick-filter:hover { background-color: var(--surface-3); }
+.nx-quick-filter[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-radius: 20px; }
+.nx-quick-content {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  padding-inline: 10px 14px;
+  gap: 8px;
+  grid-template-columns: 48% minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.nx-quick-list { overflow-y: auto; min-width: 0; }
+.nx-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 55px;
+  padding: 0 10px;
+  margin-bottom: 2px;
+  border-radius: 15px;
+  cursor: pointer;
+}
+.nx-quick-row[aria-selected="true"] { background: var(--row-selected); }
+.nx-quick-title { font-size: 13.5px; font-weight: 545; }
+.nx-quick-info { font-size: 11.5px; color: var(--text-faint); }
+.nx-quick-row[aria-selected="true"] .nx-quick-info { color: var(--text-muted); }
+.nx-quick-preview {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  overflow: hidden;
+}
+.nx-quick-preview:has(> .h-full:only-child) { display: none; }
+.nx-quick-content:has(.nx-quick-preview > .h-full:only-child) { grid-template-columns: 1fr; }
+.nx-quick-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 13px;
+  color: var(--text-faint);
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.nx-quick-heading .nx-badge { flex-shrink: 0; }
+.nx-quick-text { font-size: 14px; overflow-wrap: anywhere; }
+.nx-quick-text.font-mono { font-size: 12px; }
+.nx-quick-footer {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  padding: 12px 18px;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+@media (max-width: 670px), (max-height: 430px) {
+  .nx-quick-bar { padding: 10px 10px 6px; gap: 8px; }
+  .nx-quick-bar .nx-brand svg { width: 34px; height: 34px; }
+  .nx-quick-search { height: 37px; }
+  .nx-quick-search input { font-size: 14px; }
+  .nx-quick-filters { gap: 5px; padding: 3px 10px 8px; }
+  .nx-quick-filter { padding-inline: 11px; font-size: 12px; min-height: 29px; }
+  .nx-quick-footer { gap: 9px; padding: 9px 12px; font-size: 11.5px; }
+  .nx-quick-content { padding-inline: 8px; gap: 6px; }
+  .nx-quick-row { gap: 7px; padding-inline: 7px; height: 51px; }
+  .nx-quick-row .nx-quick-title { font-size: 13px; }
+  .nx-quick-info { font-size: 11px; }
+  .nx-quick-text.font-mono { font-size: 11.5px; }
+}
+@media (max-width: 530px) {
+  .nx-quick-filter svg, .nx-quick-footer > span:nth-child(3), .nx-quick-bar .nx-brand { display: none; }
+  .nx-quick-content { grid-template-columns: minmax(0, 1fr); }
+  .nx-quick-preview { display: none; }
+}
+@media (max-width: 400px) {
+  .nx-quick-footer > span:nth-child(2) { display: none; }
+  .nx-quick-filter { padding-inline: 9px; }
+}

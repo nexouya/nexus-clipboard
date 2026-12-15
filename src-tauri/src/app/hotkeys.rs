@@ -73,8 +73,8 @@ fn dispatch(app: &AppHandle, action: Action) {
             }
         }
         Action::Palette => {
-            if let Err(e) = window::show_launcher(app) {
-                tracing::warn!(?e, "could not open the launcher");
+            if let Err(e) = window::show_main(app) {
+                tracing::warn!(?e, "could not open the command palette");
                 return;
             }
             let _ = app.emit(crate::ipc::events::HOTKEY, "palette");
@@ -93,9 +93,8 @@ fn quick_paste(app: &AppHandle) {
 
     let target = {
         let Ok(conn) = state.conn() else { return };
-        let query = crate::domain::Query { limit: 2, ..Default::default() };
-        match crate::infra::db::items::list(&conn, &query) {
-            Ok(page) => page.items.get(1).map(|i| i.id),
+        match crate::infra::db::items::quick_paste_target(&conn) {
+            Ok(target) => target,
             Err(e) => {
                 tracing::warn!(?e, "quick paste could not read the history");
                 None

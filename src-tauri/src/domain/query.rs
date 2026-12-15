@@ -60,8 +60,8 @@ impl Default for SortBy {
     }
 }
 
-/// A page request. Pagination is keyset-based (`before`) rather than OFFSET so
-/// deep scrolling stays O(1) even with millions of rows.
+/// A page request. Keyset pagination seeks past the last visible row instead
+/// of counting earlier pages. Relevance still requires scoring matching rows.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Query {
@@ -88,12 +88,19 @@ pub struct Query {
 
 /// Opaque-to-the-UI cursor carrying both sort key and id, so ties never cause
 /// skipped or repeated rows.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cursor {
     /// Value of the active sort column on the last row of the previous page.
     pub key: i64,
     /// Id of that row, used as the tiebreaker.
     pub id: i64,
+    /// Pin-first views have a separate sort partition before the normal rows.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Exact BM25 score as a decimal string. A numeric JSON round trip through
+    /// the webview must not perturb the boundary between equally ranked items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<String>,
 }
 
 impl Query {

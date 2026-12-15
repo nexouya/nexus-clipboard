@@ -28,34 +28,30 @@ pub fn copy_to_clipboard(state: &AppState, id: i64, mode: PasteMode) -> Result<(
     let conn = state.conn()?;
     let item = items::get(&conn, id)?;
 
-    // Tell the watcher to ignore the change we are about to make, otherwise
-    // every paste would append a duplicate to the history.
-    state.expect_self_write();
-
+    // Resolve everything before arming echo suppression. A locked vault or
+    // missing blob must not cause an unrelated subsequent copy to be ignored.
     match item.kind {
         Kind::Image => {
             let key = item.blob.as_deref().ok_or(Error::NotFound)?;
             let png = state.blobs.get(key)?;
-            writer::write_image(&png)?;
+            state.write_clipboard(|| writer::write_image(&png))?;
         }
-        Kind::Files => {
-            if item.meta.files.is_empty() {
-                let body = resolve_text(state, &conn, &item)?;
-                writer::write_text(&body)?;
-            } else {
-                writer::write_files(&item.meta.files)?;
-            }
-        }
-        Kind::Rich if mode != PasteMode::CopyPlain => {
-            let plain = resolve_text(state, &conn, &item)?;
-            match item.meta.html.as_deref() {
-                Some(html) => writer::write_html(html, &plain)?,
-                None => writer::write_text(&plain)?,
-            }
+        Kind::Files if mode != PasteMode::CopyPlain && !item.meta.files.is_empty() => {
+            state.write_clipboard(|| writer::write_files(&item.meta.files))?;
         }
         _ => {
             let body = resolve_text(state, &conn, &item)?;
-            writer::write_text(&body)?;
+            state.write_clipboard(|| {
+                if item.sensitive || item.encrypted {
+                    return writer::write_private_text(&body);
+                }
+                if item.kind == Kind::Rich && mode != PasteMode::CopyPlain {
+                    if let Some(html) = &item.meta.html {
+                        return writer::write_html(html, &body);
+                    }
+                }
+                writer::write_text(&body)
+            })?;
         }
     }
 
@@ -74,8 +70,13 @@ pub fn paste_item(state: &AppState, id: i64, mode: PasteMode) -> Result<()> {
 
 /// Put arbitrary text on the clipboard (used by transforms and the AI panel).
 pub fn copy_text(state: &AppState, text: &str) -> Result<()> {
-    state.expect_self_write();
-    writer::write_text(text)
+    state.write_clipboard(|| {
+        if crate::domain::classify::detect_secret(text).is_some() {
+            writer::write_private_text(text)
+        } else {
+            writer::write_text(text)
+        }
+    })
 }
 
 /// Fetch an item's text, transparently handling blob-backed and encrypted
@@ -85,6 +86,9 @@ pub fn resolve_text(
     conn: &rusqlite::Connection,
     item: &crate::domain::Item,
 ) -> Result<String> {
+    if item.sensitive && !state.is_vault_unlocked() {
+        return Err(Error::VaultLocked);
+    }
     if item.encrypted {
         let cipher = items::cipher_of(conn, item.id)?;
         return state.decrypt(&cipher);

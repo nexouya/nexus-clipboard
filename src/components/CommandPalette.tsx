@@ -8,6 +8,7 @@
 
 import clsx from "clsx";
 import {
+  ArchiveRestore,
   ArrowDownUp,
   Clock,
   Copy,
@@ -31,9 +32,9 @@ import {
 import type { ComponentType } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { Dialog, Kbd } from "@/components/ui";
+import { ConfirmDialog, Dialog, Kbd } from "@/components/ui";
 import * as api from "@/lib/api";
-import { errorMessage } from "@/lib/types";
+import { errorMessage, type SmartFilter, type SortBy } from "@/lib/types";
 import { useApp } from "@/store/app";
 
 export interface Command {
@@ -43,6 +44,7 @@ export interface Command {
   group: string;
   icon: ComponentType<{ className?: string }>;
   shortcut?: string[];
+  confirm?: string;
   run: () => void | Promise<void>;
 }
 
@@ -96,6 +98,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const [pending, setPending] = useState<Command | null>(null);
 
   const commands = useCommands(onClose, onOpenSettings);
 
@@ -131,32 +134,6 @@ export function CommandPalette({
     node?.scrollIntoView({ block: "nearest" });
   }, [index]);
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    switch (e.key) {
-      case "ArrowDown":
-        e.preventDefault();
-        setIndex((i) => Math.min(results.length - 1, i + 1));
-        break;
-      case "ArrowUp":
-        e.preventDefault();
-        setIndex((i) => Math.max(0, i - 1));
-        break;
-      case "Enter": {
-        e.preventDefault();
-        const command = results[index];
-        if (command) {
-          void command.run();
-          onClose();
-        }
-        break;
-      }
-      case "Escape":
-        e.preventDefault();
-        onClose();
-        break;
-    }
-  };
-
   // Group headings, preserving the ranked order within each group.
   const grouped = useMemo(() => {
     const map = new Map<string, Command[]>();
@@ -168,15 +145,71 @@ export function CommandPalette({
     return [...map.entries()];
   }, [results]);
 
+  // Ranking interleaves categories. Navigation must follow rendered groups,
+  // not the ungrouped ranking (which could run the wrong command).
+  const ordered = grouped.flatMap(([, entries]) => entries);
+  const run = async (command: Command) => {
+    try {
+      await command.run();
+    } catch (e) {
+      useApp.getState().toast(errorMessage(e), "error");
+    }
+  };
+  const choose = (command: Command) => {
+    onClose();
+    if (command.confirm) setPending(command);
+    else void run(command);
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (!(e.target instanceof HTMLInputElement)) return;
+    switch (e.key) {
+      case "ArrowDown":
+        e.preventDefault();
+        setIndex((i) => Math.max(0, Math.min(results.length - 1, i + 1)));
+        break;
+      case "ArrowUp":
+        e.preventDefault();
+        setIndex((i) => Math.max(0, i - 1));
+        break;
+      case "Enter": {
+        e.preventDefault();
+        const command = ordered[index];
+        if (command && !e.repeat) choose(command);
+        break;
+      }
+      case "Escape":
+        e.preventDefault();
+        onClose();
+        break;
+    }
+  };
+
   let flatIndex = -1;
 
+  if (pending) {
+    return (
+      <ConfirmDialog
+        open
+        title={pending.label}
+        description={pending.confirm}
+        destructive
+        confirmLabel={pending.id === "empty-trash" ? "Empty trash" : "Run cleanup"}
+        onClose={() => setPending(null)}
+        onConfirm={() => void run(pending)}
+      />
+    );
+  }
+
   return (
-    <Dialog open={open} onClose={onClose} title="" width={560}>
-      <div className="-mx-5 -mt-10" onKeyDown={onKeyDown}>
-        <div className="flex items-center gap-2.5 border-b border-border px-4 py-3">
+    <Dialog open={open} onClose={onClose} title="" ariaLabel="Command palette" width={560}>
+      <div className="nx-command" onKeyDown={onKeyDown}>
+        <div className="nx-command-search">
           <Search className="size-4 shrink-0 text-text-faint" />
           <input
             autoFocus
+            aria-label="Find a command"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Type a command…"
@@ -185,7 +218,7 @@ export function CommandPalette({
           <Kbd>Esc</Kbd>
         </div>
 
-        <div ref={listRef} className="scroll-area max-h-[380px] overflow-y-auto p-1.5">
+        <div ref={listRef} className="nx-command-list scroll-area">
           {results.length === 0 ? (
             <p className="px-3 py-8 text-center text-[12.5px] text-text-faint">
               No commands match “{query}”.
@@ -204,11 +237,10 @@ export function CommandPalette({
                     <button
                       key={command.id}
                       data-index={current}
+                      data-active={active}
+                      onFocus={() => setIndex(current)}
                       onMouseMove={() => setIndex(current)}
-                      onClick={() => {
-                        void command.run();
-                        onClose();
-                      }}
+                      onClick={() => choose(command)}
                       className={clsx(
                         "flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2 py-1.5",
                         "text-left text-[12.5px] transition-colors",
@@ -236,7 +268,7 @@ export function CommandPalette({
           )}
         </div>
 
-        <div className="flex items-center gap-3 border-t border-border bg-surface-2/40 px-4 py-2 text-[11px] text-text-faint">
+        <div className="nx-command-footer">
           <span className="flex items-center gap-1">
             <Kbd>↑</Kbd>
             <Kbd>↓</Kbd> navigate
@@ -273,7 +305,15 @@ function useCommands(onClose: () => void, onOpenSettings: () => void): Command[]
     const commands: Command[] = [];
 
     // --- selection actions ---
-    if (target) {
+    if (target && !store.loading && store.query.filter === "trash") {
+      commands.push({
+        id: "restore",
+        label: targetIds.length > 1 ? `Restore ${targetIds.length} entries` : "Restore entry",
+        group: "Entry",
+        icon: ArchiveRestore,
+        run: () => guard("Restore", () => api.restoreItems(targetIds)),
+      });
+    } else if (target && !store.loading) {
       commands.push(
         {
           id: "copy",
@@ -309,7 +349,7 @@ function useCommands(onClose: () => void, onOpenSettings: () => void): Command[]
     }
 
     // --- navigation ---
-    const filters: Array<[string, string, ComponentType<{ className?: string }>]> = [
+    const filters: Array<[SmartFilter, string, ComponentType<{ className?: string }>]> = [
       ["all", "Show all entries", Layers],
       ["today", "Show today", Clock],
       ["pinned", "Show pinned", Pin],
@@ -323,12 +363,12 @@ function useCommands(onClose: () => void, onOpenSettings: () => void): Command[]
         label,
         group: "Go to",
         icon,
-        run: () => store.setFilter(value as never),
+        run: () => store.setFilter(value),
       });
     }
 
     // --- sorting ---
-    const sorts: Array<[string, string]> = [
+    const sorts: Array<[SortBy, string]> = [
       ["recent", "Sort by most recent"],
       ["created", "Sort by capture time"],
       ["frequency", "Sort by most used"],
@@ -340,7 +380,7 @@ function useCommands(onClose: () => void, onOpenSettings: () => void): Command[]
         label,
         group: "View",
         icon: ArrowDownUp,
-        run: () => store.setSort(value as never),
+        run: () => store.setSort(value),
       });
     }
 
@@ -352,28 +392,21 @@ function useCommands(onClose: () => void, onOpenSettings: () => void): Command[]
           label: "Switch to dark theme",
           group: "View",
           icon: Moon,
-          run: () => store.applySettings({ ...settings, theme: "dark" }),
+          run: () => store.applySettings({ theme: "dark" }),
         },
         {
           id: "theme-light",
           label: "Switch to light theme",
           group: "View",
           icon: Sun,
-          run: () => store.applySettings({ ...settings, theme: "light" }),
+          run: () => store.applySettings({ theme: "light" }),
         },
         {
           id: "capture-toggle",
           label: settings.capture_enabled ? "Pause clipboard capture" : "Resume clipboard capture",
           group: "Capture",
           icon: settings.capture_enabled ? Pause : Play,
-          run: async () => {
-            await api.setCapturePaused(settings.capture_enabled);
-            store.applySettings({ ...settings, capture_enabled: !settings.capture_enabled });
-            store.toast(
-              settings.capture_enabled ? "Capture paused" : "Capture resumed",
-              "success",
-            );
-          },
+          run: () => store.applySettings({ capture_enabled: !settings.capture_enabled }),
         },
         {
           id: "capture-now",
@@ -398,6 +431,7 @@ function useCommands(onClose: () => void, onOpenSettings: () => void): Command[]
       {
         id: "maintenance",
         label: "Run cleanup now",
+        confirm: "Cleanup applies your retention rules and can permanently remove expired entries.",
         group: "App",
         icon: Eraser,
         run: () =>
@@ -433,6 +467,7 @@ function useCommands(onClose: () => void, onOpenSettings: () => void): Command[]
       commands.push({
         id: "empty-trash",
         label: `Empty trash (${stats.trash})`,
+        confirm: "All entries in the trash will be permanently deleted. This cannot be undone.",
         group: "App",
         icon: Trash2,
         run: () => guard("Empty trash", () => api.emptyTrash()),

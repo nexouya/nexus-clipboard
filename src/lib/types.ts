@@ -104,6 +104,8 @@ export type SortBy = "recent" | "created" | "frequency" | "size" | "relevance";
 export interface Cursor {
   key: number;
   id: number;
+  pinned?: boolean;
+  rank?: string;
 }
 
 export interface Query {
@@ -173,7 +175,9 @@ export type AiProvider = "disabled" | "anthropic" | "openai" | "custom";
 
 export interface AiSettings {
   provider: AiProvider;
+  /** Write-only setting; empty explicitly removes a stored key. */
   api_key?: string;
+  api_key_set?: boolean;
   model: string;
   base_url?: string;
   auto_summarize: boolean;
@@ -286,6 +290,7 @@ export type Transform =
   | { kind: "sort_lines" }
   | { kind: "dedupe_lines" }
   | { kind: "count_lines" }
+  | { kind: "count_words" }
   | { kind: "summarize" }
   | { kind: "explain" }
   | { kind: "translate"; language: string }

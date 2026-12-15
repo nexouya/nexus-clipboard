@@ -1,0 +1,109 @@
+name: Windows validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  renderer:
+    name: Renderer · Chromium with synthetic IPC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test:frontend
+      - run: node --test scripts/qa/search-highlight.test.mjs
+      - run: node --test scripts/qa/history-view.test.mjs
+      - run: node --test scripts/qa/probe.test.mjs
+      - run: python -m pip install playwright==1.62.0
+      - run: python -m playwright install --with-deps chromium
+      - run: python scripts/qa/verify_ui.py --output qa-output
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: renderer-checks
+          path: qa-output/
+          if-no-files-found: warn
+          retention-days: 7
+
+  windows:
+    name: Windows x64 · MSVC, SQLite and native clipboard
+    # Never target a persistent workstation: smoke.ps1 uses the OS clipboard.
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      NEXUS_BENCH_ROWS: '300000'
+      NEXUS_BENCH_REPORT: ${{ github.workspace }}\qa-output\storage.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Prepare the disposable runner
+        run: |
+          New-Item -ItemType Directory -Path qa-output, package, native-run
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc -Vv
+          cargo -V
+          pnpm -v
+      - run: pnpm install --frozen-lockfile
+      - name: Build unsigned NSIS candidate (includes TypeScript and Vite)
+        run: pnpm exec tauri build --ci --no-sign --bundles nsis -- --locked
+      - name: Collect one installer, its hash and build provenance
+        run: |
+          $setup = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*-setup.exe' -File)
+          if ($setup.Count -ne 1) { throw "Expected one NSIS installer; found $($setup.Count)" }
+          # Cargo integration tests may replace the binary in target/release.
+          # Keep the exact release build (and dynamic loader, if any) for smoke.
+          Copy-Item src-tauri/target/release/nexus-clipboard.exe native-run
+          if (Test-Path src-tauri/target/release/WebView2Loader.dll) {
+            Copy-Item src-tauri/target/release/WebView2Loader.dll native-run
+          }
+          Copy-Item $setup[0].FullName package
+          $sha = (Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $($setup[0].Name)" | Set-Content package/SHA256SUMS.txt -Encoding ascii
+          @("commit=$env:GITHUB_SHA", "rust=$(rustc -V)", "node=$(node -v)", "pnpm=$(pnpm -v)") |
+            Set-Content package/build.txt -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows-x64-candidate
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Rust unit and integration tests
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --tests
+      - name: Search and pagination on a synthetic on-disk history
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test qa_bench -- --ignored --nocapture
+      - name: Exercise the Windows clipboard on the disposable desktop
+        timeout-minutes: 5
+        run: |
+          pwsh -NoProfile -STA -File ./scripts/smoke.ps1 -DisposableSession -ExePath "$PWD/native-run/nexus-clipboard.exe" -ReportPath "$PWD/qa-output/smoke.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-measurements
+          path: qa-output/*.json
+          if-no-files-found: warn
+          retention-days: 7

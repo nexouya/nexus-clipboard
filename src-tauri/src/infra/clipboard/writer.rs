@@ -26,6 +26,18 @@ pub fn write_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// On Windows explicitly opt secrets out of cloud sync and clipboard history.
+pub fn write_private_text(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use arboard::SetExtWindows;
+        open()?.set().exclude_from_monitoring().text(text)
+            .map_err(|e| Error::Clipboard(format!("cannot write protected text: {e}")))
+    }
+    #[cfg(not(windows))]
+    write_text(text)
+}
+
 /// Put both a plain and an HTML flavour on the clipboard, so pasting into a
 /// rich editor keeps formatting while a code editor still gets clean text.
 pub fn write_html(html: &str, plain: &str) -> Result<()> {
@@ -71,20 +83,20 @@ pub fn write_image(png: &[u8]) -> Result<()> {
 
 /// Put a file list on the clipboard.
 pub fn write_files(paths: &[String]) -> Result<()> {
-    if paths.is_empty() {
-        return Err(Error::invalid("no paths to write"));
+    if paths.is_empty() || paths.iter().any(|p| p.is_empty() || p.contains('\0')) {
+        return Err(Error::invalid("invalid file list"));
     }
+
+    // arboard publishes CF_HDROP on Windows and text/uri-list on Linux.
+    // A text write here would overwrite the native file-list flavour.
+    open()?.set().file_list(paths)
+        .map_err(|e| Error::Clipboard(format!("cannot write files: {e}")))?;
 
     #[cfg(target_os = "linux")]
-    {
-        crate::infra::platform::linux::persist_clipboard_data(
-            crate::infra::platform::linux::ClipboardPayload::Files(paths.to_vec()),
-        );
-        write_text(&paths.join("\n"))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    write_text(&paths.join("\r\n"))
+    crate::infra::platform::linux::persist_clipboard_data(
+        crate::infra::platform::linux::ClipboardPayload::Files(paths.to_vec()),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -94,6 +106,7 @@ mod tests {
     #[test]
     fn empty_file_list_is_rejected() {
         assert!(write_files(&[]).is_err());
+        assert!(write_files(&["a\0b".into()]).is_err());
     }
 
     #[test]

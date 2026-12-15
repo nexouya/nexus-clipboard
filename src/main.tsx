@@ -7,13 +7,15 @@
  */
 
 import { StrictMode, useEffect } from "react";
+import { MotionConfig } from "motion/react";
 import { createRoot } from "react-dom/client";
 
+import { Brand } from "@/components/Brand";
 import { ToastStack } from "@/components/ui";
 import { EVENTS, on } from "@/lib/events";
 import { LauncherView } from "@/views/Launcher";
 import { MainView } from "@/views/Main";
-import { applyTheme, useApp, watchSystemTheme } from "@/store/app";
+import { useApp, watchSystemTheme } from "@/store/app";
 import type { Settings } from "@/lib/types";
 
 import "@/styles/index.css";
@@ -47,10 +49,7 @@ function App() {
 
     const unsubscribers = [
       on(EVENTS.historyChanged, scheduleRefresh),
-      on<Settings>(EVENTS.settingsChanged, (settings) => {
-        useApp.setState({ settings });
-        applyTheme(settings);
-      }),
+      on<Settings>(EVENTS.settingsChanged, store.receiveSettings),
       on<boolean>(EVENTS.vaultState, (unlocked) => {
         const vault = useApp.getState().vault;
         if (vault) useApp.setState({ vault: { ...vault, unlocked } });
@@ -58,9 +57,6 @@ function App() {
       on<boolean>(EVENTS.captureState, (enabled) => {
         const settings = useApp.getState().settings;
         if (settings) useApp.setState({ settings: { ...settings, capture_enabled: enabled } });
-      }),
-      on<string>(EVENTS.hotkey, (which) => {
-        if (which === "palette") store.setPaletteOpen(true);
       }),
     ];
 
@@ -88,12 +84,7 @@ function App() {
 function Splash() {
   return (
     <div className="flex h-full items-center justify-center bg-bg">
-      <div className="flex items-center gap-2.5 opacity-60">
-        <div className="size-4 rounded-[5px] bg-[var(--accent)]" />
-        <span className="text-[13px] font-medium tracking-tight text-text-muted">
-          Nexus Clipboard
-        </span>
-      </div>
+      <Brand />
     </div>
   );
 }
@@ -117,5 +108,7 @@ const container = document.getElementById("root");
 if (!container) throw new Error("#root is missing from index.html");
 
 createRoot(container).render(
-  <StrictMode>{isLauncher ? <LauncherView /> : <App />}</StrictMode>,
+  <StrictMode>
+    <MotionConfig reducedMotion="user">{isLauncher ? <LauncherView /> : <App />}</MotionConfig>
+  </StrictMode>,
 );
