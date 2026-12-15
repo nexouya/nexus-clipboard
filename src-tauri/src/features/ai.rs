@@ -48,6 +48,7 @@ pub enum Transform {
     /// Remove duplicate lines, preserving first occurrence.
     DedupeLines,
     CountLines,
+    CountWords,
     Summarize,
     Explain,
     Translate { language: String },
@@ -97,7 +98,10 @@ pub async fn apply(state: &AppState, input: &str, transform: Transform) -> Resul
         _ => return local(input, &transform),
     };
 
-    complete(state, &prompt, input).await
+    // Block both classified text and a payload that was marked sensitive
+    // due to its original rich flavour, even if copied into the transform UI.
+    reject_protected_input(state, input, &prompt)?;
+    complete(state, &settings.ai, &prompt, input).await
 }
 
 /// Deterministic, offline transforms.
@@ -153,6 +157,7 @@ fn local(input: &str, transform: &Transform) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
+        Transform::CountWords => input.split_whitespace().count().to_string(),
         Transform::CountLines => format!(
             "{} lines · {} words · {} characters",
             input.lines().count(),
@@ -228,8 +233,62 @@ struct OpenAiResponseMessage {
     reasoning_content: Option<String>,
 }
 
-async fn complete(state: &AppState, system: &str, input: &str) -> Result<String> {
-    let settings = state.settings();
+fn reject_protected_input(state: &AppState, input: &str, prompt: &str) -> Result<()> {
+    use crate::domain::classify::detect_secret;
+    if detect_secret(input).is_some() || detect_secret(prompt).is_some() {
+        return Err(Error::Ai("Sensitive text cannot be sent to AI providers.".into()));
+    }
+    let hash = crate::util::hash_bytes(input.trim_end().as_bytes());
+    let protected: bool = state.conn()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE hash = ?1 AND deleted_at IS NULL
+                       AND (sensitive = 1 OR encrypted = 1))",
+        [hash], |row| row.get(0),
+    )?;
+    if protected {
+        return Err(Error::Ai("Protected items cannot be sent to AI providers.".into()));
+    }
+    Ok(())
+}
+
+/// Endpoints may be a server root, a /v1 base, or the complete route. Never
+/// silently fall back to a public default for a missing custom/local endpoint.
+fn provider_endpoint(ai: &crate::config::AiSettings) -> Result<reqwest::Url> {
+    let (fallback, route) = match ai.provider {
+        AiProvider::Anthropic => (Some(ANTHROPIC_URL), "/messages"),
+        AiProvider::Openai => (Some(OPENAI_DEFAULT_URL), "/chat/completions"),
+        AiProvider::Custom => (None, "/chat/completions"),
+        AiProvider::Disabled => return Err(Error::Ai("AI features are turned off.".into())),
+    };
+    let raw = ai.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(fallback)
+        .ok_or_else(|| Error::Ai("Enter a custom provider URL first.".into()))?;
+    let mut url = reqwest::Url::parse(raw)
+        .map_err(|_| Error::Ai("Invalid AI provider URL.".into()))?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || !(url.scheme() == "https" || (local && url.scheme() == "http"))
+    {
+        return Err(Error::Ai("Use HTTPS or local HTTP and a base URL without credentials or parameters.".into()));
+    }
+    let mut path = url.path().trim_end_matches('/').to_string();
+    if !path.ends_with(route) {
+        if !path.ends_with("/v1") {
+            path.push_str("/v1");
+        }
+        path.push_str(route);
+    }
+    url.set_path(&path);
+    Ok(url)
+}
+
+async fn complete(
+    state: &AppState,
+    ai: &crate::config::AiSettings,
+    system: &str,
+    input: &str,
+) -> Result<String> {
+    let endpoint = provider_endpoint(ai)?;
+    let credential = state.provider_key(ai)?;
 
     // Guard rail: never ship an unbounded payload to a third party.
     const MAX_INPUT: usize = 24_000;
@@ -245,48 +304,26 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
     };
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| Error::Ai(e.to_string()))?;
 
-    match settings.ai.provider {
-        AiProvider::Disabled => {
-            Err(Error::Ai("AI features are turned off.".into()))
-        }
+    match ai.provider {
+        AiProvider::Disabled => Err(Error::Ai("AI features are turned off.".into())),
         AiProvider::Anthropic => {
-            let api_key = settings
-                .ai
-                .api_key
-                .clone()
-                .filter(|k| !k.trim().is_empty())
+            let api_key = credential.as_deref().map(String::as_str)
                 .ok_or_else(|| Error::Ai("no API key is configured for Anthropic".into()))?;
 
-            let raw_endpoint = settings
-                .ai
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-                .unwrap_or(ANTHROPIC_URL);
-
-            let mut endpoint = raw_endpoint.trim_end_matches('/').to_string();
-            if !endpoint.ends_with("/messages") {
-                if endpoint.ends_with("/v1") {
-                    endpoint.push_str("/messages");
-                } else {
-                    endpoint.push_str("/v1/messages");
-                }
-            }
-
             let body = AnthropicRequest {
-                model: &settings.ai.model,
+                model: &ai.model,
                 max_tokens: 1024,
                 system,
                 messages: vec![AnthropicMessage { role: "user", content: input }],
             };
 
             let response = client
-                .post(&endpoint)
+                .post(endpoint.clone())
                 .header("x-api-key", api_key)
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("content-type", "application/json")
@@ -297,8 +334,7 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
 
             let status = response.status();
             if !status.is_success() {
-                let detail = response.text().await.unwrap_or_default();
-                return Err(Error::Ai(format!("provider returned {status}: {}", truncate(&detail, 300))));
+                return Err(Error::Ai(format!("provider returned {status}")));
             }
 
             let raw_text = response
@@ -307,7 +343,7 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
                 .map_err(|e| Error::Ai(format!("failed to read response: {e}")))?;
 
             let parsed: AnthropicResponse = serde_json::from_str(&raw_text)
-                .map_err(|e| Error::Ai(format!("unexpected response shape: {e} (body: {})", truncate(&raw_text, 300))))?;
+                .map_err(|_| Error::Ai("the provider returned an unexpected response".into()))?;
 
             let text = parsed
                 .content
@@ -324,26 +360,10 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
             Ok(text)
         }
         AiProvider::Openai | AiProvider::Custom => {
-            let default_url = OPENAI_DEFAULT_URL;
-            let raw_url = settings
-                .ai
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-                .unwrap_or(default_url);
-
-            // Normalize endpoint: allow passing either the root URL, /v1, or /chat/completions
-            let mut url = raw_url.trim_end_matches('/').to_string();
-            if !url.ends_with("/chat/completions") {
-                if url.ends_with("/v1") {
-                    url.push_str("/chat/completions");
-                } else {
-                    url.push_str("/v1/chat/completions");
-                }
+            if ai.provider == AiProvider::Openai && credential.is_none() {
+                return Err(Error::Ai("no API key is configured for OpenAI".into()));
             }
-
-            let is_o_series = settings.ai.model.starts_with("o1") || settings.ai.model.starts_with("o3");
+            let is_o_series = ai.model.starts_with("o1") || ai.model.starts_with("o3");
             let (max_tokens, max_completion_tokens) = if is_o_series {
                 (None, Some(1024))
             } else {
@@ -351,7 +371,7 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
             };
 
             let body = OpenAiRequest {
-                model: &settings.ai.model,
+                model: &ai.model,
                 messages: vec![
                     OpenAiMessage { role: "system", content: system },
                     OpenAiMessage { role: "user", content: input },
@@ -361,11 +381,11 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
             };
 
             let mut req = client
-                .post(&url)
+                .post(endpoint)
                 .header("content-type", "application/json")
                 .json(&body);
 
-            if let Some(key) = settings.ai.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            if let Some(key) = credential.as_deref() {
                 req = req.header("authorization", format!("Bearer {key}"));
             }
 
@@ -376,8 +396,7 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
 
             let status = response.status();
             if !status.is_success() {
-                let detail = response.text().await.unwrap_or_default();
-                return Err(Error::Ai(format!("provider returned {status}: {}", truncate(&detail, 300))));
+                return Err(Error::Ai(format!("provider returned {status}")));
             }
 
             let raw_text = response
@@ -386,7 +405,7 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
                 .map_err(|e| Error::Ai(format!("failed to read response: {e}")))?;
 
             let parsed: OpenAiResponse = serde_json::from_str(&raw_text)
-                .map_err(|e| Error::Ai(format!("unexpected response shape: {e} (body: {})", truncate(&raw_text, 300))))?;
+                .map_err(|_| Error::Ai("the provider returned an unexpected response".into()))?;
 
             let text = parsed
                 .choices
@@ -402,17 +421,6 @@ async fn complete(state: &AppState, system: &str, input: &str) -> Result<String>
             Ok(text)
         }
     }
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
 }
 
 // ---------------------------------------------------------------------------
@@ -580,6 +588,55 @@ mod tests {
     fn dedent_strips_common_indentation() {
         assert_eq!(dedent("    a\n    b"), "a\nb");
         assert_eq!(dedent("  a\n    b"), "a\n  b");
+    }
+
+    #[test]
+    fn word_count_is_local_and_handles_multilingual_whitespace() {
+        assert_eq!(run("  سلام\nدنیا\tHello  ", Transform::CountWords), "3");
+        assert_eq!(run("", Transform::CountWords), "0");
+        assert!(!Transform::CountWords.needs_ai());
+    }
+
+    #[test]
+    fn custom_provider_cannot_fall_back_to_a_public_service() {
+        let mut ai = crate::config::AiSettings {
+            provider: AiProvider::Custom, ..Default::default()
+        };
+        assert!(provider_endpoint(&ai).is_err());
+        for invalid in ["http://example.invalid", "https://user@example.invalid",
+                        "https://example.invalid?key=abc", "file:///private"] {
+            ai.base_url = Some(invalid.into());
+            assert!(provider_endpoint(&ai).is_err());
+        }
+        ai.base_url = Some("http://localhost:11434/v1/".into());
+        assert_eq!(provider_endpoint(&ai).unwrap().as_str(), "http://localhost:11434/v1/chat/completions");
+        ai.provider = AiProvider::Anthropic;
+        ai.base_url = None;
+        assert_eq!(provider_endpoint(&ai).unwrap().as_str(), ANTHROPIC_URL);
+    }
+
+    #[test]
+    fn provider_guard_blocks_credentials_in_text_prompts_and_known_protected_rows() {
+        let dir = std::env::temp_dir().join(format!("nexus-ai-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(dir.clone()).unwrap();
+        let text = "password=syntheticmarker";
+        assert!(reject_protected_input(&state, text, "translate").is_err());
+        assert!(reject_protected_input(&state, "hello", text).is_err());
+        assert!(reject_protected_input(&state, "hello", "translate").is_ok());
+
+        let snapshot = crate::domain::Snapshot::Text {
+            text: "hello".into(), html: Some(format!("<b>{text}</b>")),
+        };
+        let hash = crate::util::hash_bytes(&snapshot.hash_material());
+        let mut item = crate::domain::classify::classify(&snapshot, hash);
+        assert!(item.sensitive);
+        item.body = None;
+        let conn = state.conn().unwrap();
+        crate::infra::db::items::insert(&conn, &item, None, 1).unwrap();
+        assert!(reject_protected_input(&state, "hello", "translate").is_err());
+        drop(conn);
+        drop(state);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

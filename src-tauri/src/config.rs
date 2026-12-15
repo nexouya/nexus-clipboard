@@ -72,13 +72,16 @@ impl Default for AiProvider {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiSettings {
     pub provider: AiProvider,
-    /// Stored encrypted in the vault, never in this struct when persisted.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Write-only IPC input. Omission preserves the bound credential; an
+    /// empty string explicitly clears it. Never serialize it or log it.
+    #[serde(skip_serializing)]
     pub api_key: Option<String>,
+    #[serde(skip_deserializing)]
+    pub api_key_set: bool,
     pub model: String,
     /// Base URL for API endpoints (OpenAI-compatible, proxies, Ollama, etc.).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,11 +92,21 @@ pub struct AiSettings {
     pub summarize_threshold: usize,
 }
 
+impl std::fmt::Debug for AiSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiSettings")
+            .field("provider", &self.provider)
+            .field("api_key_set", &self.api_key_set)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
             provider: AiProvider::Disabled,
             api_key: None,
+            api_key_set: false,
             model: "claude-sonnet-5".into(),
             base_url: None,
             auto_summarize: false,
@@ -180,7 +193,7 @@ impl Default for Settings {
 
             theme: Theme::System,
             density: Density::Comfortable,
-            accent: "#6366f1".into(),
+            accent: "#10b981".into(),
             launcher_follows_cursor: false,
             paste_on_select: true,
             hide_after_paste: true,
@@ -217,7 +230,7 @@ impl Settings {
         }
     }
 
-    pub fn save(&self, conn: &Conn) -> Result<()> {
+    pub fn save(&self, conn: &rusqlite::Connection) -> Result<()> {
         meta::set_setting_raw(conn, SETTINGS_KEY, &serde_json::to_string(self)?)
     }
 
@@ -238,7 +251,8 @@ impl Settings {
 /// never carries key material along with it.
 pub fn load_vault(conn: &Conn) -> Result<Option<crate::infra::crypto::VaultConfig>> {
     match meta::get_setting_raw(conn, VAULT_KEY)? {
-        Some(json) => Ok(serde_json::from_str(&json).ok()),
+        // Never silently replace an unreadable vault with a new key.
+        Some(json) => Ok(Some(serde_json::from_str(&json)?)),
         None => Ok(None),
     }
 }

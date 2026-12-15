@@ -1,62 +1,183 @@
-//! Translating user search text into a safe FTS5 MATCH expression.
-//!
-//! FTS5 has its own query syntax, and raw user input routinely contains
-//! characters that make it throw (`"`, `*`, `:`, `-`, `(`). Rather than reject
-//! those, we tokenise the input ourselves and rebuild a well-formed expression,
-//! so search can never fail on punctuation.
+//! Compile user text into bound FTS5 terms and, where FTS drops punctuation,
+//! literal checks. Only a genuinely blank search means "show all history".
 
-/// Words shorter than this are still indexed but do not get a prefix wildcard,
-/// otherwise every one-letter query would scan the whole index.
+use regex::Regex;
+
 const MIN_PREFIX_LEN: usize = 2;
 
-/// Build an FTS5 MATCH expression from arbitrary user text.
-///
-/// Returns `None` when the input contains nothing searchable, in which case the
-/// caller should fall back to a plain (non-FTS) listing.
-///
-/// Supported user syntax:
-/// - bare words are ANDed, with the trailing word treated as a prefix so
-///   results narrow as you type
-/// - `"quoted phrases"` match verbatim
-/// - `-word` excludes
-pub fn build(input: &str) -> Option<String> {
-    let tokens = tokenize(input);
-    if tokens.is_empty() {
-        return None;
+/// FTS5's NOT is binary: exclusion-only searches need a SQL anti-join.
+pub(crate) enum Expression {
+    Match(String),
+    Exclude(String),
+}
+
+pub(crate) struct Literal {
+    pub forms: Vec<String>,
+    pub exclude: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    pub expression: Option<Expression>,
+    pub literals: Vec<Literal>,
+    focus: Option<String>,
+}
+
+impl Plan {
+    /// Match only the last positive term for positioning the visible excerpt.
+    /// The index, not this regex, decides which rows qualify.
+    pub fn focus(&self) -> Option<Regex> {
+        let pattern = self.focus.as_ref()?;
+        if pattern.len() > 2048 {
+            return None;
+        }
+        Regex::new(pattern).ok()
     }
+}
 
-    let last = tokens.len() - 1;
-    let mut parts: Vec<String> = Vec::with_capacity(tokens.len());
+/// Standalone MATCH expression. History queries use `plan` as they also
+/// support exclusions alone and punctuation that is not indexed by unicode61.
+pub fn build(input: &str) -> Option<String> {
+    match plan(input).expression? {
+        Expression::Match(expr) => Some(expr),
+        Expression::Exclude(_) => None,
+    }
+}
 
+/// Bare words are ANDed, the last word also accepts prefix matches, quoted
+/// phrases keep whole tokens, and -word excludes. All FTS input is quoted.
+pub(crate) fn plan(input: &str) -> Plan {
+    let input = input.trim();
+    let mut plan = Plan::default();
+    if input.is_empty() {
+        return plan;
+    }
+    let tokens = tokenize(input);
+    let mut terms = Vec::new();
+    let mut excluded = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
-        let quoted = quote(&token.text);
-        let part = match token.kind {
-            TokenKind::Phrase => quoted,
-            TokenKind::Exclude => format!("NOT {quoted}"),
-            TokenKind::Word => {
-                // Only the final word gets prefix matching: it is the one the
-                // user is still typing.
-                if i == last && token.text.chars().count() >= MIN_PREFIX_LEN {
-                    format!("{quoted}*")
-                } else {
-                    quoted
+        let negative = token.kind == TokenKind::Exclude;
+        let cleaned = sanitize(&token.text);
+        let literal = cleaned.is_empty()
+            || token
+                .text
+                .chars()
+                .any(|c| !c.is_alphanumeric() && !separator(c));
+        if literal {
+            // C++, C#, #tags, URLs and emoji must not degrade to "C", a
+            // bare word, or an unfiltered timeline. FTS still narrows mixed
+            // searches before the exact punctuation check.
+            plan.literals.push(Literal {
+                forms: keyboard_forms(&token.text.to_ascii_lowercase()),
+                exclude: negative,
+            });
+        }
+        let prefix = token.kind == TokenKind::Word
+            && i + 1 == tokens.len()
+            && cleaned.chars().count() >= MIN_PREFIX_LEN;
+        if !negative {
+            let text = if literal { &token.text } else { &cleaned };
+            plan.focus = Some(focus_pattern(text, literal, prefix));
+        }
+        if cleaned.is_empty() || (negative && literal) {
+            continue;
+        }
+
+        let mut choices = vec![];
+        for form in keyboard_forms(&cleaned) {
+            let quoted = quote(&form);
+            if prefix {
+                // The exact term contributes to BM25 as well as the prefix.
+                // Otherwise "notebook" ties "note" for a search for "note".
+                choices.push(format!("{quoted}*"));
+            }
+            choices.push(quoted);
+        }
+        let part = if choices.len() == 1 {
+            choices.pop().unwrap()
+        } else {
+            format!("({})", choices.join(" OR "))
+        };
+        if negative {
+            excluded.push(part);
+        } else {
+            terms.push(part);
+        }
+    }
+    if !terms.is_empty() {
+        let mut expr = terms.join(" AND ");
+        for term in excluded {
+            expr.push_str(" NOT ");
+            expr.push_str(&term);
+        }
+        plan.expression = Some(Expression::Match(expr));
+    } else if !excluded.is_empty() {
+        plan.expression = Some(Expression::Exclude(excluded.join(" OR ")));
+    } else if plan.literals.is_empty() {
+        // An unmatched quote or empty quoted phrase still isn't a blank query.
+        plan.literals.push(Literal {
+            forms: vec![input.to_ascii_lowercase()],
+            exclude: false,
+        });
+        plan.focus = Some(focus_pattern(input, true, false));
+    }
+    plan
+}
+
+/// Keep the original spelling and at most four keyboard variants. This works
+/// with existing indexes and does not rewrite the user's clipboard data.
+fn keyboard_forms(text: &str) -> Vec<String> {
+    let mut forms = vec![text.to_owned()];
+    if text.contains(['ی', 'ي', 'ک', 'ك']) {
+        for kaf in ["ک", "ك"] {
+            for yeh in ["ی", "ي"] {
+                let form = text.replace(['ک', 'ك'], kaf).replace(['ی', 'ي'], yeh);
+                if !forms.contains(&form) {
+                    forms.push(form);
                 }
             }
-        };
-        parts.push(part);
-    }
-
-    // FTS5 treats juxtaposition as AND, but being explicit avoids surprises
-    // when a NOT clause lands in the middle.
-    let mut expr = String::new();
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            expr.push_str(if part.starts_with("NOT ") { " " } else { " AND " });
         }
-        expr.push_str(part);
     }
+    forms
+}
 
-    Some(expr)
+fn focus_pattern(text: &str, literal: bool, prefix: bool) -> String {
+    let body = keyboard_forms(text)
+        .iter()
+        .map(|form| regex::escape(form).replace(' ', r"[\s\x{200c}]+"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let before = if literal { "" } else { r"\b" };
+    let after = if literal || prefix { "" } else { r"\b" };
+    format!("(?i){before}(?:{body}){after}")
+}
+
+/// Return a compact, Unicode-safe snippet only when the matching text would
+/// otherwise be beyond the visible part of the row.
+pub(crate) fn excerpt(text: &str, start: usize) -> String {
+    let left = text[..start]
+        .char_indices()
+        .rev()
+        .nth(11)
+        .map_or(0, |(n, _)| n);
+    let right = text[start..]
+        .char_indices()
+        .nth(105)
+        .map_or(text.len(), |(n, _)| start + n);
+    let mut result = String::new();
+    if left > 0 {
+        result.push('…');
+    }
+    result.push_str(
+        &text[left..right]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    if right < text.len() {
+        result.push('…');
+    }
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,62 +202,62 @@ fn tokenize(input: &str) -> Vec<Token> {
             chars.next();
             continue;
         }
-
-        if c == '"' {
+        let mut text = String::new();
+        let mut kind = TokenKind::Word;
+        if c == '-' || c == '!' {
             chars.next();
-            let mut phrase = String::new();
+            // Treat --flags, negative numbers, and isolated signs literally.
+            if chars
+                .peek()
+                .is_some_and(|ch| ch.is_alphabetic() || *ch == '"')
+            {
+                kind = TokenKind::Exclude;
+            } else {
+                text.push(c);
+            }
+        }
+
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            if kind == TokenKind::Word {
+                kind = TokenKind::Phrase;
+            }
             for c in chars.by_ref() {
                 if c == '"' {
                     break;
                 }
-                phrase.push(c);
+                text.push(c);
             }
-            let cleaned = sanitize(&phrase);
-            if !cleaned.is_empty() {
-                tokens.push(Token { text: cleaned, kind: TokenKind::Phrase });
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                text.push(c);
+                chars.next();
             }
-            continue;
         }
 
-        let exclude = c == '-' || c == '!';
-        if exclude {
-            chars.next();
-        }
-
-        let mut word = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() {
-                break;
-            }
-            word.push(c);
-            chars.next();
-        }
-
-        let cleaned = sanitize(&word);
-        if !cleaned.is_empty() {
-            tokens.push(Token {
-                text: cleaned,
-                kind: if exclude { TokenKind::Exclude } else { TokenKind::Word },
-            });
+        if !text.trim().is_empty() {
+            tokens.push(Token { text, kind });
         }
     }
-
     tokens
 }
 
-/// Strip everything the unicode61 tokenizer would not index anyway, so the
-/// rebuilt expression can never contain FTS5 operators.
+fn separator(c: char) -> bool {
+    c.is_whitespace() || c == '\u{200c}'
+}
+
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// FTS5 string literal: wrap in double quotes, doubling any inner quote.
-/// Sanitisation already removed quotes, but this stays correct if that changes.
 fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -155,7 +276,7 @@ mod tests {
     #[test]
     fn last_word_is_a_prefix() {
         let expr = build("hello wor").unwrap();
-        assert_eq!(expr, "\"hello\" AND \"wor\"*");
+        assert_eq!(expr, r#""hello" AND ("wor"* OR "wor")"#);
     }
 
     #[test]
@@ -178,9 +299,18 @@ mod tests {
     #[test]
     fn fts_operators_cannot_leak_through() {
         // Any of these would be a syntax error if passed to FTS5 verbatim.
-        for input in ["a AND (b OR c*", "foo: bar", "\"unclosed", "* * *", "NEAR(a b)"] {
+        for input in [
+            "a AND (b OR c*",
+            "foo: bar",
+            "\"unclosed",
+            "* * *",
+            "NEAR(a b)",
+        ] {
             if let Some(expr) = build(input) {
-                assert!(!expr.contains('('), "parens leaked from {input:?}: {expr}");
+                assert!(
+                    !expr.contains("NEAR("),
+                    "operator leaked from {input:?}: {expr}"
+                );
                 assert!(!expr.contains(':'), "colon leaked from {input:?}: {expr}");
             }
         }

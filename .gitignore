@@ -19,3 +19,8 @@ Thumbs.db
 # Local overrides
 .env
 .env.local
+
+# Generated QA outputs
+__pycache__/
+*.pyc
+qa-output/

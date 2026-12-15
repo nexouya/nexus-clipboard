@@ -10,6 +10,8 @@
 import { create } from "zustand";
 
 import * as api from "@/lib/api";
+import { applyPalette } from "@/lib/palette";
+import { automaticSort } from "@/lib/search";
 import type {
   Collection,
   Cursor,
@@ -39,9 +41,12 @@ interface AppStore {
   cursor: Cursor | null;
   loading: boolean;
   loadingMore: boolean;
+  loadingMoreError: string | null;
   error: string | null;
 
   query: Query;
+  /** null follows automatic recency/best-match ordering. */
+  explicitSort: Exclude<SortBy, "relevance"> | null;
   stats: Stats | null;
   tags: Tag[];
   collections: Collection[];
@@ -59,10 +64,10 @@ interface AppStore {
 
   // --- actions ---
   init: () => Promise<void>;
-  refresh: () => Promise<void>;
-  loadMore: () => Promise<void>;
-  setQuery: (patch: Partial<Query>) => void;
-  setSearch: (text: string) => void;
+  refresh: (refreshStats?: boolean) => Promise<void>;
+  loadMore: (retry?: boolean) => Promise<void>;
+  setQuery: (patch: Partial<Query>, debounceMs?: number) => void;
+  setSearch: (text: string, debounceMs?: number) => void;
   setFilter: (filter: SmartFilter) => void;
   setSort: (sort: SortBy) => void;
   toggleKind: (kind: Kind) => void;
@@ -76,7 +81,8 @@ interface AppStore {
   moveActive: (delta: number) => void;
 
   reloadReference: () => Promise<void>;
-  applySettings: (settings: Settings) => Promise<void>;
+  applySettings: (patch: Partial<Settings>) => Promise<void>;
+  receiveSettings: (settings: Settings) => void;
   setVault: (vault: VaultStatus) => void;
 
   setPaletteOpen: (open: boolean) => void;
@@ -90,7 +96,25 @@ interface AppStore {
  * classic search-as-you-type bug.
  */
 let requestToken = 0;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+let statsToken = 0;
+let initializing = false;
+let savingSettings: Promise<void> | undefined;
+let queuedSettings: Partial<Settings> | undefined;
 let toastSeq = 0;
+
+function sameDestination(left: Settings["ai"], right: Settings["ai"]) {
+  const normalized = (value?: string) => (value ?? "").trim().replace(/\/+$/, "");
+  return left.provider === right.provider && normalized(left.base_url) === normalized(right.base_url);
+}
+
+/** The write-only provider key must never enter the public store. */
+function publicSettings(settings: Settings): Settings {
+  if (settings.ai.api_key === undefined) return settings;
+  const ai = { ...settings.ai };
+  delete ai.api_key;
+  return { ...settings, ai };
+}
 
 export const useApp = create<AppStore>((set, get) => ({
   ready: false,
@@ -99,9 +123,11 @@ export const useApp = create<AppStore>((set, get) => ({
   cursor: null,
   loading: false,
   loadingMore: false,
+  loadingMoreError: null,
   error: null,
 
   query: emptyQuery(),
+  explicitSort: null,
   stats: null,
   tags: [],
   collections: [],
@@ -117,10 +143,14 @@ export const useApp = create<AppStore>((set, get) => ({
   // -------------------------------------------------------------------------
 
   async init() {
+    // StrictMode remounts effects in development. Bootstrap is shared and
+    // needs to run once, even if the first IPC response is still pending.
+    if (initializing || (get().ready && get().settings)) return;
+    initializing = true;
     try {
       const boot = await api.bootstrap();
       set({
-        settings: boot.settings,
+        settings: publicSettings(boot.settings),
         stats: boot.stats,
         tags: boot.tags,
         collections: boot.collections,
@@ -129,19 +159,36 @@ export const useApp = create<AppStore>((set, get) => ({
         ready: true,
       });
       applyTheme(boot.settings);
-      await get().refresh();
+      await get().refresh(false);
     } catch (e) {
       set({ error: errorMessage(e), ready: true });
+    } finally {
+      initializing = false;
     }
   },
 
-  async refresh() {
+  async refresh(refreshStats = true) {
+    // A filter, tray or history event can refresh the pending query early.
+    // In that case its scheduled request would be redundant.
+    clearTimeout(searchTimer);
+    searchTimer = undefined;
     const token = ++requestToken;
-    set({ loading: true, error: null });
+    // Superseding loadMore invalidates its token. Reset its flag here as the
+    // stale request is deliberately prevented from touching state again.
+    set({ loading: true, loadingMore: false, loadingMoreError: null, error: null });
+
+    // Counts are independent of the active query. Typing must not rescan the
+    // whole history, nor should a stats failure hide an otherwise valid page.
+    if (refreshStats) {
+      const revision = ++statsToken;
+      void api.getStats().then((stats) => {
+        if (revision === statsToken) set({ stats });
+      }).catch(() => { /* Leave the last valid counts in place. */ });
+    }
 
     try {
       const query = { ...get().query, cursor: null };
-      const [page, stats] = await Promise.all([api.listItems(query), api.getStats()]);
+      const page = await api.listItems(query);
       if (token !== requestToken) return;
 
       const activeId = page.items.some((i) => i.id === get().activeId)
@@ -152,7 +199,6 @@ export const useApp = create<AppStore>((set, get) => ({
         items: page.items,
         total: page.total ?? null,
         cursor: page.next ?? null,
-        stats,
         loading: false,
         activeId,
         // Drop selected ids that fell out of the current result set.
@@ -160,16 +206,19 @@ export const useApp = create<AppStore>((set, get) => ({
       });
     } catch (e) {
       if (token !== requestToken) return;
-      set({ loading: false, error: errorMessage(e) });
+      set({
+        loading: false, error: errorMessage(e),
+        items: [], selection: [], activeId: null, cursor: null, total: null,
+      });
     }
   },
 
-  async loadMore() {
-    const { cursor, loadingMore, loading, items, query } = get();
-    if (!cursor || loadingMore || loading) return;
+  async loadMore(retry = false) {
+    const { cursor, loadingMore, loadingMoreError, loading, items, query } = get();
+    if (!cursor || loadingMore || loading || (loadingMoreError && !retry)) return;
 
     const token = requestToken;
-    set({ loadingMore: true });
+    set({ loadingMore: true, loadingMoreError: null });
 
     try {
       const page = await api.listItems({ ...query, cursor });
@@ -186,29 +235,52 @@ export const useApp = create<AppStore>((set, get) => ({
       });
     } catch (e) {
       if (token !== requestToken) return;
-      set({ loadingMore: false, error: errorMessage(e) });
+      // The viewport still intersects the end of the list. Automatically
+      // retrying from that observer would spin on a persistent IPC failure.
+      set({ loadingMore: false, loadingMoreError: errorMessage(e) });
     }
   },
 
-  setQuery(patch) {
-    set({ query: { ...get().query, ...patch, cursor: null } });
-    void get().refresh();
+  setQuery(patch, debounceMs = 0) {
+    // Debounce *only* IPC. The field, list, preview, keyboard selection and
+    // command palette must describe the same query even before its timer fires.
+    // Bump the epoch now so a superseded request cannot repopulate old rows.
+    clearTimeout(searchTimer);
+    ++requestToken;
+    set({
+      query: { ...get().query, ...patch, cursor: null },
+      items: [],
+      cursor: null,
+      total: null,
+      activeId: null,
+      selection: [],
+      loading: true,
+      loadingMore: false,
+      loadingMoreError: null,
+      error: null,
+    });
+    if (debounceMs > 0) {
+      searchTimer = setTimeout(() => void get().refresh(false), debounceMs);
+    } else {
+      void get().refresh(false);
+    }
   },
 
-  setSearch(text) {
-    // Relevance ordering only makes sense while searching; restore recency
-    // automatically when the box is cleared.
-    const sort: SortBy = text.trim() ? "relevance" : "recent";
-    set({ query: { ...get().query, text, sort, cursor: null } });
-    void get().refresh();
+  setSearch(text, debounceMs = 0) {
+    if (text === get().query.text) return;
+    // An explicit sort survives typing, deleting and clearing the field.
+    // Choosing Best match returns to automatic ranking for future searches.
+    const sort = get().explicitSort ?? automaticSort(text);
+    get().setQuery({ text, sort }, text.trim() ? debounceMs : 0);
   },
 
   setFilter(filter) {
-    get().setQuery({ filter });
+    get().setQuery({ filter, collection: null });
   },
 
   setSort(sort) {
-    get().setQuery({ sort });
+    set({ explicitSort: sort === "relevance" ? null : sort });
+    get().setQuery({ sort: sort === "relevance" ? automaticSort(get().query.text) : sort });
   },
 
   toggleKind(kind) {
@@ -230,14 +302,17 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   resetFilters() {
-    set({ query: { ...emptyQuery(), text: get().query.text } });
-    void get().refresh();
+    const { text, sort } = get().query;
+    get().setQuery({ ...emptyQuery(), text, sort });
   },
 
   // -------------------------------------------------------------------------
 
   select(id, mode = "replace") {
     const { selection, items } = get();
+    // A late pointer event from a row removed by an input change must not
+    // reactivate its preview while the next search is still pending.
+    if (!items.some((entry) => entry.id === id)) return;
 
     if (mode === "toggle") {
       set({
@@ -270,6 +345,7 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   setActive(id) {
+    if (id != null && !get().items.some((entry) => entry.id === id)) return;
     set({ activeId: id });
   },
 
@@ -278,7 +354,7 @@ export const useApp = create<AppStore>((set, get) => ({
     if (!items.length) return;
 
     const current = items.findIndex((i) => i.id === activeId);
-    const next = Math.max(0, Math.min(items.length - 1, (current === -1 ? 0 : current) + delta));
+    const next = current < 0 ? 0 : Math.max(0, Math.min(items.length - 1, current + delta));
     const target = items[next];
     if (!target) return;
 
@@ -291,26 +367,67 @@ export const useApp = create<AppStore>((set, get) => ({
   // -------------------------------------------------------------------------
 
   async reloadReference() {
+    const revision = ++statsToken;
     try {
       const [tags, collections, stats] = await Promise.all([
         api.listTags(),
         api.listCollections(),
         api.getStats(),
       ]);
-      set({ tags, collections, stats });
+      set({ tags, collections, ...(revision === statsToken && { stats }) });
     } catch (e) {
       set({ error: errorMessage(e) });
     }
   },
 
-  async applySettings(settings) {
-    try {
-      const saved = await api.saveSettings(settings);
-      set({ settings: saved });
-      applyTheme(saved);
-    } catch (e) {
-      get().toast(errorMessage(e), "error");
+  receiveSettings(settings) {
+    // save_settings echoes the saved object to both webviews. On the writer,
+    // a newer local edit may already be queued when that echo arrives.
+    if (savingSettings) return;
+    set({ settings: publicSettings(settings) });
+    applyTheme(settings);
+  },
+
+  async applySettings(patch) {
+    const before = get().settings;
+    if (!before) return;
+    const next = publicSettings({ ...before, ...patch });
+    if (patch.ai && !sameDestination(before.ai, patch.ai)) {
+      next.ai = { ...next.ai, api_key_set: false };
     }
+    set({ settings: next });
+    if (patch.theme !== undefined || patch.accent !== undefined) applyTheme(next);
+
+    // Coalesce edits made during an IPC call and serialize writes. A slow
+    // response must never roll back newer keystrokes, toggles or theme edits.
+    const pendingAi = queuedSettings?.ai;
+    queuedSettings = { ...queuedSettings, ...patch };
+    // A key belongs only to the provider and endpoint it was submitted for.
+    // Never forward it when a second edit switches either destination.
+    if (patch.ai && patch.ai.api_key === undefined && pendingAi?.api_key !== undefined
+      && sameDestination(pendingAi, patch.ai)) {
+      queuedSettings.ai = { ...patch.ai, api_key: pendingAi.api_key };
+    }
+    if (savingSettings) return savingSettings;
+    savingSettings = Promise.resolve().then(async () => {
+      let persisted = before;
+      try {
+        while (queuedSettings) {
+          const changes = queuedSettings;
+          queuedSettings = undefined;
+          try {
+            persisted = publicSettings(await api.saveSettings({ ...persisted, ...changes }));
+          } catch (e) {
+            get().toast(errorMessage(e), "error");
+          }
+        }
+        set({ settings: persisted });
+        applyTheme(persisted);
+      } finally {
+        savingSettings = undefined;
+      }
+    });
+    return savingSettings;
   },
 
   setVault(vault) {
@@ -323,7 +440,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
   toast(message, tone = "info") {
     const id = ++toastSeq;
-    set({ toasts: [...get().toasts, { id, message, tone }] });
+    set({ toasts: [...get().toasts.slice(-3), { id, message, tone }] });
     // Errors stay long enough to read; confirmations get out of the way.
     window.setTimeout(() => get().dismissToast(id), tone === "error" ? 6000 : 2600);
   },
@@ -335,7 +452,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
 /**
  * Push theme and accent into the document. Mirrored into `localStorage` so the
- * inline script in `index.html` can apply them before the next first paint.
+ * bootstrap script in `index.html` can apply them before the next first paint.
  */
 export function applyTheme(settings: Settings) {
   const dark =
@@ -344,7 +461,7 @@ export function applyTheme(settings: Settings) {
       window.matchMedia("(prefers-color-scheme: dark)").matches);
 
   document.documentElement.classList.toggle("dark", dark);
-  document.documentElement.style.setProperty("--accent", settings.accent);
+  applyPalette(settings.accent);
 
   try {
     localStorage.setItem("nexus.theme", settings.theme);

@@ -10,7 +10,7 @@ import { Sparkles } from "lucide-react";
 import type { ReactNode } from "react";
 import { useState } from "react";
 
-import { Menu, MenuItem, MenuLabel, MenuSeparator } from "@/components/ui";
+import { ConfirmDialog, Menu, MenuItem, MenuLabel, MenuSeparator } from "@/components/ui";
 import * as api from "@/lib/api";
 import type { Transform } from "@/lib/types";
 import { errorMessage } from "@/lib/types";
@@ -51,7 +51,8 @@ const LINES: Entry[] = [
   { label: "Sort lines", transform: { kind: "sort_lines" } },
   { label: "Reverse lines", transform: { kind: "reverse_lines" } },
   { label: "Remove duplicates", transform: { kind: "dedupe_lines" } },
-  { label: "Count lines & words", transform: { kind: "count_lines" } },
+  { label: "Word count", transform: { kind: "count_words" } },
+  { label: "Lines, words & characters", transform: { kind: "count_lines" } },
 ];
 
 const AI: Entry[] = [
@@ -71,7 +72,9 @@ export function TransformMenu({
 }) {
   const [running, setRunning] = useState(false);
   const toast = useApp((s) => s.toast);
-  const aiEnabled = useApp((s) => s.settings?.ai.provider !== "disabled");
+  const [pending, setPending] = useState<Entry | null>(null);
+  const provider = useApp((s) => s.settings?.ai.provider ?? "disabled");
+  const aiEnabled = provider !== "disabled";
 
   const apply = async (transform: Transform) => {
     if (running) return;
@@ -97,6 +100,19 @@ export function TransformMenu({
     </>
   );
 
+  if (pending) {
+    return (
+      <ConfirmDialog
+        open
+        title={`${pending.label} with AI?`}
+        description={`Only this entry will be sent to your configured ${provider} provider. Review the result before saving.`}
+        confirmLabel={pending.label}
+        onClose={() => setPending(null)}
+        onConfirm={() => { if (aiEnabled) void apply(pending.transform); }}
+      />
+    );
+  }
+
   return (
     <Menu trigger={trigger} width={230}>
       <div className="scroll-area max-h-[380px] overflow-y-auto">
@@ -114,7 +130,7 @@ export function TransformMenu({
             key={entry.label}
             disabled={!aiEnabled}
             icon={<Sparkles />}
-            onSelect={() => void apply(entry.transform)}
+            onSelect={() => setPending(entry)}
           >
             {entry.label}
           </MenuItem>

@@ -104,6 +104,33 @@ fn maybe_downscale(png: Vec<u8>, width: u32, height: u32) -> Result<(Vec<u8>, u3
     Ok((out, w, h))
 }
 
+/// A sharper, bounded preview for visible Gallery cards. Do not send the
+/// original clipboard image or cache a second set of images on disk.
+pub fn gallery_thumbnail(png: &[u8]) -> Result<String> {
+    use base64::Engine;
+    const GALLERY_EDGE: u32 = 480;
+    let mut decoder = image::ImageReader::with_format(
+        std::io::Cursor::new(png), image::ImageFormat::Png,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_PIXELS);
+    limits.max_image_height = Some(MAX_IMAGE_PIXELS);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    decoder.limits(limits);
+    let decoded = decoder.decode()?;
+    let preview = if decoded.width().max(decoded.height()) > GALLERY_EDGE {
+        decoded.resize(GALLERY_EDGE, GALLERY_EDGE, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let mut out = Vec::new();
+    preview.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
+    if out.len() > 1024 * 1024 {
+        return Err(Error::invalid("gallery thumbnail exceeds its size budget"));
+    }
+    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(out)))
+}
+
 /// Build a small PNG thumbnail as a data URI for the list view.
 pub fn thumbnail(png: &[u8], max_edge: u32) -> Option<String> {
     use base64::Engine;
@@ -159,6 +186,21 @@ mod tests {
         let png = encode_png(&solid_rgba(64, 64), 64, 64).unwrap();
         let uri = thumbnail(&png, 16).unwrap();
         assert!(uri.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn gallery_thumb_keeps_aspect_ratio_and_does_not_upscale() {
+        use base64::Engine;
+        for (width, height, expected) in [(960, 540, (480, 270)), (63, 24, (63, 24))] {
+            let rgba = vec![255; width as usize * height as usize * 4];
+            let png = encode_png(&rgba, width, height).unwrap();
+            let data_uri = gallery_thumbnail(&png).unwrap();
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(data_uri.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+            let image = image::load_from_memory(&data).unwrap();
+            assert_eq!((image.width(), image.height()), expected);
+        }
+        assert!(gallery_thumbnail(b"invalid").is_err());
     }
 
     #[test]

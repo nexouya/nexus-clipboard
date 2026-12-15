@@ -18,7 +18,7 @@ use std::os::windows::ffi::OsStringExt;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
 };
 
 use crate::error::{Error, Result};
@@ -114,25 +114,52 @@ fn process_name(hwnd: HWND) -> Option<String> {
     full.rsplit('\\').next().map(|s| s.to_string())
 }
 
-/// Bring `hwnd` back to the foreground and send Ctrl+V.
-///
-/// Windows restricts `SetForegroundWindow` to the process that currently owns
-/// focus. Because the launcher window *is* that process at the moment the user
-/// picks an item, the call succeeds — but only if we hide our own window first,
-/// which the caller does.
-pub fn paste_into(hwnd: isize) -> Result<()> {
-    if hwnd != 0 {
-        let target = HWND(hwnd as *mut std::ffi::c_void);
-        // SAFETY: handle originated from GetForegroundWindow. If the window has
-        // since closed the call simply fails, which we tolerate: the user may
-        // have switched apps, and pasting into whatever is focused now is the
-        // expected behaviour.
-        unsafe { let _ = SetForegroundWindow(target); };
-        // Focus changes are asynchronous; without a beat the keystroke can land
-        // in the window that is on its way out.
-        std::thread::sleep(std::time::Duration::from_millis(60));
-    }
+/// The actual owner is more reliable than foreground focus after a debounce.
+/// Some applications publish without an owner; the caller checks both.
+pub fn clipboard_owner_app() -> Option<String> {
+    // SAFETY: no arguments. A null/invalid owner yields None.
+    process_name(unsafe { GetClipboardOwner() }.ok()?)
+}
 
+/// Respect the OS opt-out marker also used by password managers.
+pub fn excludes_monitoring() -> bool {
+    let name = windows::core::w!("ExcludeClipboardContentFromMonitorProcessing");
+    // SAFETY: static, NUL-terminated input; this only queries availability.
+    unsafe {
+        let format = RegisterClipboardFormatW(name);
+        format != 0 && IsClipboardFormatAvailable(format).is_ok()
+    }
+}
+
+/// A failed foreground switch must never paste into an unrelated application.
+pub fn paste_into(hwnd: isize) -> Result<()> {
+    let unavailable = || Error::platform("Copied. The previous window is unavailable; paste manually.");
+    let target = HWND(hwnd as *mut std::ffi::c_void);
+    let mut pid = 0;
+    // SAFETY: the target may have closed. Each Win32 call validates the
+    // handle; the pid out-pointer lives for the entire call.
+    unsafe {
+        if hwnd == 0 || !IsWindow(Some(target)).as_bool()
+            || GetWindowThreadProcessId(target, Some(&mut pid)) == 0
+            || pid == std::process::id()
+        {
+            return Err(unavailable());
+        }
+        if GetForegroundWindow() != target && !SetForegroundWindow(target).as_bool() {
+            return Err(unavailable());
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let mut current_pid = 0;
+    // SAFETY: revalidate both PID and actual focus at dispatch, not only
+    // when requesting the asynchronous focus change.
+    unsafe {
+        if GetWindowThreadProcessId(target, Some(&mut current_pid)) == 0
+            || current_pid != pid || GetForegroundWindow() != target
+        {
+            return Err(unavailable());
+        }
+    }
     send_ctrl_v()
 }
 
@@ -336,6 +363,11 @@ pub(crate) use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_paste_target_fails_before_synthesizing_input() {
+        assert!(matches!(paste_into(0), Err(Error::Platform(_))));
+    }
 
     #[test]
     fn extracts_html_fragment() {

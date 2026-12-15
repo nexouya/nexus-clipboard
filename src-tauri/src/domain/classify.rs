@@ -9,8 +9,8 @@ use regex::Regex;
 
 use super::item::{Kind, Meta, NewItem, Snapshot};
 
-/// Text longer than this is never scanned character-by-character by the more
-/// expensive heuristics; we sample the head instead.
+/// Sample only the head for code highlighting. Privacy checks must cover the
+/// complete payload, including a credential at the end of a large document.
 const DEEP_SCAN_LIMIT: usize = 16 * 1024;
 
 /// Preview text stored on the row. Long enough to be useful in the list and for
@@ -73,12 +73,12 @@ static RE_SECRETS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
     vec![
         (Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(), "aws_access_key"),
         (Regex::new(r"(?i)aws_secret_access_key\s*[=:]\s*\S{30,}").unwrap(), "aws_secret"),
-        (Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b").unwrap(), "github_token"),
+        (Regex::new(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{30,}\b").unwrap(), "github_token"),
         (Regex::new(r"\bsk-(ant-)?[A-Za-z0-9_\-]{20,}\b").unwrap(), "api_key"),
         (Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b").unwrap(), "slack_token"),
         (Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b").unwrap(), "jwt"),
         (Regex::new(r"-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----").unwrap(), "private_key"),
-        (Regex::new(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*\S{6,}").unwrap(), "credential_pair"),
+        (Regex::new(r#"(?i)\b(?:password|passwd|pwd|secret|(?:access[_-]?)?token|api[_-]?key)["']?\s*[=:]\s*["']?[^\s"',}]{6,}"#).unwrap(), "credential_pair"),
         (Regex::new(r"\b(?:\d[ -]*?){13,19}\b").unwrap(), "card_number"),
         (Regex::new(r"(?i)\b(postgres|mysql|mongodb(\+srv)?|redis|amqp)://[^\s:]+:[^\s@]+@").unwrap(), "connection_string"),
     ]
@@ -151,13 +151,14 @@ fn classify_text(text: &str, html: Option<&str>, hash: String) -> NewItem {
         chars: Some(text.chars().count() as u32),
         words: Some(text.split_whitespace().count() as u32),
         lines: Some(text.lines().count().max(1) as u32),
-        html: html.map(|h| h.to_string()),
         ..Default::default()
     };
 
     // Secrets win over every other classification: we would rather encrypt a
     // false positive than store a real credential in the clear.
-    let secret_reason = detect_secret(trimmed);
+    // Rich clipboard formats may contain the same credential or embed another
+    // one in a link. Never persist the unencrypted HTML sidecar in either case.
+    let secret_reason = detect_secret(trimmed).or_else(|| html.and_then(detect_secret));
     let sensitive = secret_reason.is_some();
     if let Some(reason) = secret_reason {
         meta.secret_reason = Some(reason.to_string());
@@ -176,6 +177,7 @@ fn classify_text(text: &str, html: Option<&str>, hash: String) -> NewItem {
     }
 
     let kind = detect_text_kind(trimmed, html, &mut meta);
+    meta.html = html.map(str::to_owned);
 
     NewItem {
         kind,
@@ -218,7 +220,11 @@ fn detect_text_kind(trimmed: &str, html: Option<&str>, meta: &mut Meta) -> Kind 
         return Kind::Json;
     }
 
-    let scan = &trimmed[..trimmed.len().min(DEEP_SCAN_LIMIT)];
+    let mut end = trimmed.len().min(DEEP_SCAN_LIMIT);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let scan = &trimmed[..end];
     if let Some((language, score)) = code_score(scan) {
         // Require either a strong single signal or multi-line structure so a
         // stray "const" in prose does not flip the whole item to code.
@@ -287,17 +293,15 @@ fn code_score(s: &str) -> Option<(&'static str, u32)> {
     best.map(|(lang, _)| (lang, total))
 }
 
-fn detect_secret(s: &str) -> Option<&'static str> {
-    if s.len() > DEEP_SCAN_LIMIT {
-        return None;
-    }
+pub(crate) fn detect_secret(s: &str) -> Option<&'static str> {
     for (re, reason) in RE_SECRETS.iter() {
-        if re.is_match(s) {
-            // Card-number detection is noisy; require a Luhn check before we
-            // treat a long digit run as a real card.
-            if *reason == "card_number" && !luhn_valid(s) {
-                continue;
-            }
+        // Check each candidate, not unrelated digits elsewhere in the document.
+        let matches = if *reason == "card_number" {
+            re.find_iter(s).any(|m| luhn_valid(m.as_str()))
+        } else {
+            re.is_match(s)
+        };
+        if matches {
             return Some(reason);
         }
     }
@@ -327,9 +331,8 @@ fn luhn_valid(s: &str) -> bool {
 
 /// Secrets get a masked preview so the list view never renders a live credential.
 fn mask_secret(s: &str) -> String {
-    let visible: String = s.chars().take(4).collect();
     let len = s.chars().count();
-    format!("{visible}{} ({len} chars)", "•".repeat(8))
+    format!("•••••••• ({len} chars)")
 }
 
 fn normalize_color(s: &str) -> Option<String> {
@@ -456,6 +459,27 @@ mod tests {
         assert_eq!(item.kind, Kind::Secret);
         assert!(item.sensitive);
         assert!(!item.preview.contains("abcdefghij"));
+    }
+
+    #[test]
+    fn multilingual_prefix_does_not_split_a_utf8_character() {
+        let text = format!("x{}🌿", "سلام ".repeat(DEEP_SCAN_LIMIT / 4));
+        assert!(!text.is_char_boundary(DEEP_SCAN_LIMIT));
+        assert_eq!(kind_of(&text), Kind::Text);
+    }
+
+    #[test]
+    fn sensitive_rich_text_never_persists_its_html_or_visible_prefix() {
+        let snap = Snapshot::Text {
+            text: "Nina".into(),
+            html: Some(r#"<a href="?token=synthetic">Nina</a>"#.into()),
+        };
+        let item = classify(&snap, "h".into());
+        assert!(item.sensitive);
+        assert!(item.meta.html.is_none());
+        assert!(!item.preview.contains("Nina"));
+        assert_eq!(kind_of(r#"{"password": "synthetic"}"#), Kind::Secret);
+        assert_eq!(kind_of("2025; card 4242 4242 4242 4242; 12:10"), Kind::Secret);
     }
 
     #[test]

@@ -35,6 +35,8 @@ export const getItem = (id: number, reveal = false) =>
   invoke<Item>("get_item", { id, reveal });
 
 export const getImage = (id: number) => invoke<string>("get_image", { id });
+export const getImageThumbnail = (id: number) =>
+  invoke<string>("get_image_thumbnail", { id });
 
 export const getStats = () => invoke<Stats>("get_stats");
 

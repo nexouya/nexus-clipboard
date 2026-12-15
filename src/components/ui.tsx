@@ -12,6 +12,8 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ButtonHTMLAttributes,
@@ -19,6 +21,8 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+
+import { useFloating } from "./useFloating";
 
 // ---------------------------------------------------------------------------
 // Button
@@ -34,25 +38,6 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   loading?: boolean;
 }
 
-const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
-  primary:
-    "bg-[var(--accent)] text-white hover:brightness-110 active:brightness-95 " +
-    "shadow-[0_1px_2px_hsl(var(--shadow-color)/0.2),inset_0_1px_0_hsl(0_0%_100%/0.16)]",
-  secondary:
-    "bg-surface-2 text-text border border-border hover:bg-surface-3 hover:border-border-strong",
-  ghost: "text-text-muted hover:text-text hover:bg-surface-2",
-  subtle: "bg-surface-2/60 text-text-muted hover:bg-surface-2 hover:text-text",
-  danger:
-    "bg-[var(--danger)] text-white hover:brightness-110 active:brightness-95 " +
-    "shadow-[0_1px_2px_hsl(var(--shadow-color)/0.2)]",
-};
-
-const BUTTON_SIZES: Record<ButtonSize, string> = {
-  xs: "h-6 px-2 text-[11.5px] gap-1 rounded-[var(--radius-xs)]",
-  sm: "h-7.5 px-2.5 gap-1.5 rounded-[var(--radius-sm)]",
-  md: "h-9 px-3.5 gap-2 rounded-[var(--radius-md)]",
-};
-
 export function Button({
   variant = "secondary",
   size = "sm",
@@ -65,16 +50,13 @@ export function Button({
 }: ButtonProps) {
   return (
     <button
+      type="button"
       {...rest}
       disabled={disabled || loading}
-      className={clsx(
-        "inline-flex items-center justify-center font-medium whitespace-nowrap",
-        "transition-[background-color,color,border-color,filter,opacity] duration-150",
-        "disabled:opacity-45 disabled:pointer-events-none no-drag",
-        BUTTON_VARIANTS[variant],
-        BUTTON_SIZES[size],
-        className,
-      )}
+      aria-busy={loading || undefined}
+      data-tone={variant}
+      data-size={size}
+      className={clsx("nx-button no-drag", className)}
     >
       {loading ? <Spinner className="size-3.5" /> : icon}
       {children}
@@ -92,13 +74,7 @@ export function IconButton({
     <Button
       {...rest}
       size={size}
-      className={clsx(
-        "!px-0 aspect-square",
-        size === "xs" && "!h-6 w-6",
-        size === "sm" && "!h-7.5 w-7.5",
-        size === "md" && "!h-9 w-9",
-        className,
-      )}
+      className={clsx("nx-icon", className)}
     />
   );
 }
@@ -134,13 +110,7 @@ interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
 export function Input({ icon, suffix, className, ...rest }: InputProps) {
   return (
     <div
-      className={clsx(
-        "group relative flex items-center gap-2 rounded-[var(--radius-md)]",
-        "bg-surface-2 border border-border transition-colors duration-150",
-        "focus-within:border-[color-mix(in_oklch,var(--accent)_55%,transparent)]",
-        "focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--accent)_12%,transparent)]",
-        className,
-      )}
+      className={clsx("nx-input group", className)}
     >
       {icon && (
         <span className="pl-2.5 text-text-faint group-focus-within:text-text-muted transition-colors">
@@ -148,6 +118,7 @@ export function Input({ icon, suffix, className, ...rest }: InputProps) {
         </span>
       )}
       <input
+        aria-label={rest.placeholder}
         {...rest}
         className={clsx(
           "peer min-w-0 flex-1 bg-transparent py-1.5 text-[13px] text-text",
@@ -169,7 +140,7 @@ export function Kbd({ children, className }: { children: ReactNode; className?: 
   return (
     <kbd
       className={clsx(
-        "inline-flex h-5 min-w-5 items-center justify-center rounded-[5px] px-1.5",
+        "nx-key inline-flex h-5 min-w-5 items-center justify-center rounded-[5px] px-1.5",
         "bg-surface-3 text-[10.5px] font-medium text-text-muted",
         "border border-border-strong/60 shadow-[0_1px_0_hsl(var(--shadow-color)/0.14)]",
         "font-sans tracking-wide",
@@ -207,14 +178,14 @@ export function Badge({
   return (
     <span
       className={clsx(
-        "inline-flex items-center gap-1 rounded-full px-1.5 py-px",
+        "nx-badge inline-flex items-center gap-1 rounded-full px-1.5 py-px",
         "text-[10.5px] font-medium leading-[1.5]",
         className,
       )}
       style={
         color
           ? {
-              color,
+              color: `color-mix(in srgb, ${color} 38%, var(--text))`,
               background: `color-mix(in oklch, ${color} 14%, transparent)`,
               boxShadow: `inset 0 0 0 1px color-mix(in oklch, ${color} 22%, transparent)`,
             }
@@ -242,26 +213,15 @@ export function Tooltip({
   delay?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState({ x: 0, y: 0 });
   const anchorRef = useRef<HTMLSpanElement>(null);
-  const timer = useRef<number>(0);
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const timer = useRef(0);
+  const position = useFloating(open, anchorRef, tooltipRef, side, "center");
 
   const show = () => {
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => {
-      const rect = anchorRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const positions = {
-        top: { x: rect.left + rect.width / 2, y: rect.top - 8 },
-        bottom: { x: rect.left + rect.width / 2, y: rect.bottom + 8 },
-        left: { x: rect.left - 8, y: rect.top + rect.height / 2 },
-        right: { x: rect.right + 8, y: rect.top + rect.height / 2 },
-      };
-      setCoords(positions[side]);
-      setOpen(true);
-    }, delay);
+    timer.current = window.setTimeout(() => setOpen(true), delay);
   };
-
   const hide = () => {
     window.clearTimeout(timer.current);
     setOpen(false);
@@ -269,40 +229,33 @@ export function Tooltip({
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
-  const transforms = {
-    top: "translate(-50%, -100%)",
-    bottom: "translate(-50%, 0)",
-    left: "translate(-100%, -50%)",
-    right: "translate(0, -50%)",
-  };
-
   return (
     <>
       <span
         ref={anchorRef}
         onMouseEnter={show}
         onMouseLeave={hide}
+        onFocus={(event) => {
+          if (event.target.matches(":focus-visible")) show();
+        }}
+        onBlur={hide}
         onPointerDown={hide}
-        className="contents"
+        onKeyDown={hide}
+        className="inline-flex shrink-0"
       >
         {children}
       </span>
-      {open &&
-        createPortal(
-          <div
-            role="tooltip"
-            className={clsx(
-              "pointer-events-none fixed z-[9999] animate-fade-in",
-              "rounded-[var(--radius-sm)] bg-surface-3 px-2 py-1",
-              "text-[11.5px] text-text elevation-2 border border-border-strong/50",
-              "max-w-[280px] whitespace-nowrap",
-            )}
-            style={{ left: coords.x, top: coords.y, transform: transforms[side] }}
-          >
-            {label}
-          </div>,
-          document.body,
-        )}
+      {open && createPortal(
+        <div
+          ref={tooltipRef}
+          role="tooltip"
+          className="nx-tooltip animate-fade-in elevation-2"
+          style={position}
+        >
+          {label}
+        </div>,
+        document.body,
+      )}
     </>
   );
 }
@@ -310,6 +263,10 @@ export function Tooltip({
 // ---------------------------------------------------------------------------
 // Dialog
 // ---------------------------------------------------------------------------
+
+// A compact library can open a second modal. Escape belongs to the topmost
+// dialog, even if the two React portals are mounted into different subtrees.
+const dialogStack: HTMLDivElement[] = [];
 
 export function Dialog({
   open,
@@ -319,6 +276,7 @@ export function Dialog({
   children,
   footer,
   width = 460,
+  ariaLabel,
 }: {
   open: boolean;
   onClose: () => void;
@@ -327,21 +285,61 @@ export function Dialog({
   children?: ReactNode;
   footer?: ReactNode;
   width?: number;
+  ariaLabel?: string;
 }) {
   const titleId = useId();
 
-  useEffect(() => {
-    if (!open) return;
+  const panel = useRef<HTMLDivElement>(null);
+  // Snapshot before descendants with autoFocus take focus during the commit.
+  const returnFocus = useMemo(() => open ? document.activeElement : null, [open]);
+  const dismiss = useRef(onClose);
+  useLayoutEffect(() => { dismiss.current = onClose; });
+
+  useLayoutEffect(() => {
+    const dialog = panel.current;
+    if (!open || !dialog) return;
+
+    const root = dialogStack.at(-1) ?? document.getElementById("root");
+    dialogStack.push(dialog);
+    const priorInert = root?.inert;
+    if (root) root.inert = true;
+    const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>(
+      'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]',
+    )).filter((node) => node.getClientRects().length > 0);
+    if (!dialog.contains(document.activeElement)) (focusable()[0] ?? dialog).focus();
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
+      if (dialogStack.at(-1) !== dialog || document.querySelector('[role="menu"]')) return;
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        dismiss.current();
+      } else if (e.key === "Tab") {
+        const controls = focusable();
+        const first = controls[0] ?? dialog;
+        const last = controls.at(-1) ?? dialog;
+        if (!dialog.contains(document.activeElement) || document.activeElement === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
       }
     };
-    // Capture phase so a dialog always wins over list-level key handling.
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      const index = dialogStack.indexOf(dialog);
+      if (index >= 0) dialogStack.splice(index, 1);
+      if (root) root.inert = priorInert ?? false;
+      // The outgoing panel can remain mounted for its exit animation. Restore
+      // after React's commit, unless a second dialog has already taken focus.
+      queueMicrotask(() => {
+        if (!(returnFocus instanceof HTMLElement) || !returnFocus.isConnected) return;
+        if (document.activeElement === document.body || dialog.contains(document.activeElement)) {
+          returnFocus.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [open, returnFocus]);
 
   return createPortal(
     <AnimatePresence>
@@ -358,20 +356,20 @@ export function Dialog({
             onClick={onClose}
           />
           <motion.div
+            ref={panel}
             role="dialog"
+            tabIndex={-1}
+            aria-label={ariaLabel}
             aria-modal="true"
-            aria-labelledby={titleId}
-            className={clsx(
-              "relative w-full rounded-[var(--radius-xl)] border border-border",
-              "bg-surface elevation-float overflow-hidden",
-            )}
+            aria-labelledby={title ? titleId : undefined}
+            className="nx-dialog scroll-area elevation-float"
             style={{ maxWidth: width }}
             initial={{ opacity: 0, scale: 0.96, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: 6 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
           >
-            <div className="px-5 pt-4 pb-3">
+            {title && <div className="nx-dialog-heading">
               <h2 id={titleId} className="text-[14.5px] font-semibold text-text">
                 {title}
               </h2>
@@ -380,10 +378,10 @@ export function Dialog({
                   {description}
                 </p>
               )}
-            </div>
-            {children && <div className="px-5 pb-2">{children}</div>}
+            </div>}
+            {children && <div className={title ? "nx-dialog-body" : undefined}>{children}</div>}
             {footer && (
-              <div className="flex items-center justify-end gap-2 border-t border-border bg-surface-2/50 px-5 py-3">
+              <div className="nx-dialog-actions">
                 {footer}
               </div>
             )}
@@ -462,20 +460,9 @@ export function Switch({
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={clsx(
-        "relative h-[19px] w-[33px] shrink-0 rounded-full transition-colors duration-200",
-        "disabled:opacity-45 disabled:pointer-events-none no-drag",
-        checked ? "bg-[var(--accent)]" : "bg-surface-3 border border-border-strong/70",
-      )}
+      className="nx-switch no-drag"
     >
-      <motion.span
-        className={clsx(
-          "absolute top-[2px] size-[15px] rounded-full bg-white",
-          "shadow-[0_1px_2px_hsl(var(--shadow-color)/0.3)]",
-        )}
-        animate={{ left: checked ? 16 : 2 }}
-        transition={{ type: "spring", stiffness: 700, damping: 34 }}
-      />
+      <span />
     </button>
   );
 }
@@ -489,8 +476,10 @@ export function Segmented<T extends string>({
   options,
   onChange,
   size = "sm",
+  label,
 }: {
   value: T;
+  label?: string;
   options: Array<{ value: T; label: ReactNode; title?: string }>;
   onChange: (value: T) => void;
   size?: "xs" | "sm";
@@ -500,12 +489,27 @@ export function Segmented<T extends string>({
   return (
     <div
       role="radiogroup"
-      className={clsx(
-        "inline-flex items-center gap-0.5 rounded-[var(--radius-md)]",
-        "bg-surface-2 p-0.5 border border-border",
-      )}
+      aria-label={label}
+      className="nx-segmented"
+      data-size={size}
+      onKeyDown={(e) => {
+        const current = options.findIndex((o) => o.value === value);
+        let next: number;
+        switch (e.key) {
+          case "ArrowRight": case "ArrowDown": next = (current + 1) % options.length; break;
+          case "ArrowLeft": case "ArrowUp": next = (current + options.length - 1) % options.length; break;
+          case "Home": next = 0; break;
+          case "End": next = options.length - 1; break;
+          default: return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
+        const nextOption = options[next];
+        if (nextOption) onChange(nextOption.value);
+      }}
     >
-      {options.map((option) => {
+      {options.map((option, index) => {
         const active = option.value === value;
         return (
           <button
@@ -514,16 +518,13 @@ export function Segmented<T extends string>({
             aria-checked={active}
             title={option.title}
             onClick={() => onChange(option.value)}
-            className={clsx(
-              "relative rounded-[calc(var(--radius-md)-3px)] font-medium transition-colors no-drag",
-              size === "xs" ? "h-5.5 px-2 text-[11px]" : "h-6.5 px-2.5 text-[12px]",
-              active ? "text-text" : "text-text-faint hover:text-text-muted",
-            )}
+            tabIndex={active || (index === 0 && options.every((entry) => entry.value !== value)) ? 0 : -1}
+            className="no-drag"
           >
             {active && (
               <motion.span
                 layoutId={`segmented-${groupId}`}
-                className="absolute inset-0 rounded-[calc(var(--radius-md)-3px)] bg-surface elevation-1"
+                className="nx-segment-marker"
                 transition={{ type: "spring", stiffness: 520, damping: 38 }}
               />
             )}
@@ -556,65 +557,75 @@ export function Menu({
   width?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState({ x: 0, y: 0 });
   const anchorRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const position = useFloating(open, anchorRef, menuRef, "bottom", align);
 
-  const toggle = () => {
-    const rect = anchorRef.current?.getBoundingClientRect();
-    if (!rect) return;
-
-    // Flip upwards when there is not enough room below.
-    const below = window.innerHeight - rect.bottom;
-    const y = below < 200 ? rect.top - 6 : rect.bottom + 6;
-    const x = align === "end" ? rect.right : rect.left;
-
-    setCoords({ x, y });
-    setOpen((v) => !v);
+  const close = () => {
+    setOpen(false);
+    anchorRef.current?.querySelector("button")?.focus({ preventScroll: true });
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!anchorRef.current?.contains(e.target as Node)) setOpen(false);
+    const panel = menuRef.current;
+    if (!panel) return;
+
+    const entries = () => Array.from(panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    const active = panel.querySelector<HTMLButtonElement>('[aria-checked="true"]');
+    (active ?? entries()[0])?.focus({ preventScroll: true });
+
+    const onDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return;
+      if (anchorRef.current?.contains(event.target) || panel.contains(event.target)) return;
+      setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" || event.key === "Tab") {
+        if (event.key === "Escape") event.preventDefault();
+        event.stopPropagation();
+        close();
+        return;
+      }
+      const buttons = entries();
+      const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      let next: number;
+      switch (event.key) {
+        case "ArrowUp": next = (i - 1 + buttons.length) % buttons.length; break;
+        case "ArrowDown": next = (i + 1) % buttons.length; break;
+        case "Home": next = 0; break;
+        case "End": next = buttons.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      buttons[next]?.focus();
     };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [open]);
 
-  const flipped = coords.y < (anchorRef.current?.getBoundingClientRect().top ?? 0);
-
   return (
-    <div ref={anchorRef} className="contents">
-      {trigger({ open, toggle })}
-      {open &&
-        createPortal(
-          <MenuCtx.Provider value={{ close: () => setOpen(false) }}>
-            <div
-              role="menu"
-              className={clsx(
-                "fixed z-[9997] animate-scale-in origin-top",
-                "rounded-[var(--radius-lg)] border border-border bg-surface",
-                "elevation-3 p-1 overflow-hidden",
-              )}
-              style={{
-                left: coords.x,
-                top: coords.y,
-                width,
-                transform: `translate(${align === "end" ? "-100%" : "0"}, ${flipped ? "-100%" : "0"})`,
-              }}
-            >
-              {children}
-            </div>
-          </MenuCtx.Provider>,
-          document.body,
-        )}
+    <div ref={anchorRef} className="inline-flex shrink-0">
+      {trigger({ open, toggle: () => setOpen((v) => !v) })}
+      {open && createPortal(
+        <MenuCtx.Provider value={{ close }}>
+          <div
+            ref={menuRef}
+            role="menu"
+            className="nx-menu scroll-area elevation-3 animate-scale-in"
+            style={{ width, ...position }}
+          >
+            {children}
+          </div>
+        </MenuCtx.Provider>,
+        document.body,
+      )}
     </div>
   );
 }
@@ -640,11 +651,13 @@ export function MenuItem({
 
   return (
     <button
-      role="menuitem"
+      role={checked === undefined ? "menuitem" : "menuitemradio"}
+      aria-checked={checked}
+      tabIndex={-1}
       disabled={disabled}
       onClick={() => {
-        onSelect?.();
         close();
+        onSelect?.();
       }}
       className={clsx(
         "flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 py-[5px]",
@@ -657,7 +670,7 @@ export function MenuItem({
     >
       {icon && <span className="shrink-0 text-text-muted [&>svg]:size-3.5">{icon}</span>}
       <span className="min-w-0 flex-1 truncate">{children}</span>
-      {checked && <span className="text-[var(--accent)]">✓</span>}
+      {checked && <span aria-hidden className="text-[var(--accent)]">✓</span>}
       {shortcut && <KeyCombo keys={shortcut} />}
     </button>
   );
@@ -691,14 +704,9 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-3 px-8 text-center animate-fade-in">
+    <div className="nx-empty animate-fade-in scroll-area">
       {icon && (
-        <div
-          className={clsx(
-            "flex size-12 items-center justify-center rounded-[var(--radius-lg)]",
-            "bg-surface-2 text-text-faint [&>svg]:size-5.5",
-          )}
-        >
+        <div className="nx-empty-art" aria-hidden>
           {icon}
         </div>
       )}
@@ -734,7 +742,7 @@ export function ToastStack({
   };
 
   return createPortal(
-    <div className="pointer-events-none fixed bottom-4 left-1/2 z-[9999] flex -translate-x-1/2 flex-col items-center gap-2">
+    <div aria-live="polite" aria-relevant="additions" className="pointer-events-none fixed bottom-4 left-1/2 z-[9999] flex -translate-x-1/2 flex-col items-center gap-2">
       <AnimatePresence initial={false}>
         {toasts.map((toast) => (
           <motion.button
@@ -746,7 +754,7 @@ export function ToastStack({
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
             onClick={() => onDismiss(toast.id)}
             className={clsx(
-              "pointer-events-auto max-w-[380px] rounded-[var(--radius-lg)] border px-3 py-2",
+              "nx-toast pointer-events-auto max-w-[380px] rounded-[var(--radius-lg)] border px-3 py-2",
               "text-[12.5px] elevation-3 text-left",
               tones[toast.tone],
             )}

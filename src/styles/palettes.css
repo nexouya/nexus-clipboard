@@ -1,0 +1,122 @@
+/* A palette describes a material, not just a highlight. Values cascade down to
+   the sample cards, which use the same tokens as the live window. */
+:root, [data-palette="mint"] {
+  --ink: #00634e;
+  --shine: #a9ffe2;
+  --base-light: #e8f1ed;
+  --base-dark: #0d1414;
+  --metal-dark: #182121;
+  --metal-light: #fafffc;
+  --ally: #d1bfff;
+  --ally-ink: #614794;
+  --tint: #70debc;
+}
+[data-palette="iris"] {
+  --ink: #643fa0;
+  --shine: #d8bdff;
+  --base-light: #eee9f7;
+  --base-dark: #141119;
+  --metal-dark: #221f29;
+  --metal-light: #fffbff;
+  --ally: #a4f0d6;
+  --ally-ink: #00654d;
+  --tint: #ba8efc;
+}
+[data-palette="steel"] {
+  --ink: #005c94;
+  --shine: #a6daff;
+  --base-light: #e8f1fc;
+  --base-dark: #0c141c;
+  --metal-dark: #1a2430;
+  --metal-light: #fbfdff;
+  --ally: #98f1e7;
+  --ally-ink: #006461;
+  --tint: #80c1ff;
+}
+[data-palette="rose"] {
+  --ink: #94315d;
+  --shine: #ffbad8;
+  --base-light: #f8eaf0;
+  --base-dark: #181116;
+  --metal-dark: #291e25;
+  --metal-light: #fffbfd;
+  --ally: #c2cfff;
+  --ally-ink: #475998;
+  --tint: #ff8fbe;
+}
+[data-palette="copper"] {
+  --ink: #8c400e;
+  --shine: #ffc295;
+  --base-light: #f8ecdf;
+  --base-dark: #19130e;
+  --metal-dark: #29211a;
+  --metal-light: #fffcf8;
+  --ally: #ebde85;
+  --ally-ink: #696014;
+  --tint: #ef9959;
+}
+[data-palette="graphite"] {
+  --ink: #38424e;
+  --shine: #e2e7f0;
+  --base-light: #eceef1;
+  --base-dark: #101114;
+  --metal-dark: #1f2125;
+  --metal-light: #fdfdff;
+  --ally: #a5ceff;
+  --ally-ink: #284f7f;
+  --tint: #b4bece;
+}
+
+:root, .palette-sample {
+  color-scheme: light;
+  --bg: var(--base-light);
+  --surface: var(--metal-light);
+  --surface-2: color-mix(in srgb, var(--base-light) 68%, var(--surface));
+  --surface-3: color-mix(in srgb, var(--bg) 92%, var(--ink));
+  --accent: var(--ink);
+  --on-accent: white;
+  --secondary: var(--ally-ink);
+  --text: color-mix(in srgb, #191b1d 92%, var(--ink));
+  --text-muted: color-mix(in srgb, #444549 78%, var(--ink));
+  --text-faint: color-mix(in srgb, #55585e 84%, var(--ink));
+  --border: color-mix(in srgb, var(--text) 12%, var(--surface));
+  --border-strong: color-mix(in srgb, var(--text) 27%, var(--surface));
+  --tonal: color-mix(in srgb, var(--tint) 33%, var(--surface));
+  --on-tonal: color-mix(in srgb, var(--ink) 75%, black);
+  --row-selected: color-mix(in srgb, var(--tint) 25%, var(--surface));
+  --bg-subtle: color-mix(in srgb, var(--surface) 50%, var(--bg));
+  --shadow-color: 220 15% 22%;
+  --overlay: rgb(19 20 25 / 0.36);
+  --success: #12683d;
+  --warning: #855100;
+  --danger: #a72821;
+  --on-danger: white;
+  --info: #145e9b;
+}
+
+:root.dark, .dark .palette-sample {
+  color-scheme: dark;
+  --bg: var(--base-dark);
+  --surface: var(--metal-dark);
+  --surface-2: color-mix(in srgb, var(--metal-dark) 94%, var(--shine));
+  --surface-3: color-mix(in srgb, var(--metal-dark) 88%, var(--shine));
+  --accent: var(--shine);
+  --on-accent: color-mix(in srgb, var(--ink) 50%, black);
+  --secondary: var(--ally);
+  --text: color-mix(in srgb, #f3f4f6 88%, var(--shine));
+  --text-muted: color-mix(in srgb, #c3c4c7 80%, var(--shine));
+  --text-faint: color-mix(in srgb, #a0a4ad 84%, var(--shine));
+  --border: color-mix(in srgb, var(--text) 11%, var(--surface));
+  --border-strong: color-mix(in srgb, var(--text) 26%, var(--surface));
+  --tonal: color-mix(in srgb, var(--tint) 26%, var(--surface));
+  --on-tonal: color-mix(in srgb, var(--shine) 66%, white);
+  --row-selected: color-mix(in srgb, var(--tint) 17%, var(--surface));
+  --bg-subtle: color-mix(in srgb, var(--surface) 62%, var(--bg));
+  --shadow-color: 224 40% 3%;
+  --overlay: rgb(5 7 10 / 0.65);
+  --success: #99eab5;
+  --warning: #ffcf85;
+  --danger: #ffb4ab;
+  --on-danger: #650a0c;
+  --info: #a9d7ff;
+}

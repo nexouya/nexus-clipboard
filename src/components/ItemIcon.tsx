@@ -51,11 +51,11 @@ export function ItemIcon({
   const color = kindColor(item.kind);
 
   // A thumbnail is far more informative than a generic image glyph.
-  if (item.kind === "image" && item.meta.thumb) {
+  if (!item.sensitive && item.kind === "image" && item.meta.thumb) {
     return (
       <div
         className={clsx(
-          "shrink-0 overflow-hidden rounded-[var(--radius-sm)]",
+          "nx-item-icon",
           "border border-border bg-surface-2",
           className,
         )}
@@ -73,11 +73,11 @@ export function ItemIcon({
     );
   }
 
-  if (item.kind === "color" && item.meta.color) {
+  if (!item.sensitive && item.kind === "color" && item.meta.color) {
     return (
       <div
         className={clsx(
-          "shrink-0 rounded-[var(--radius-sm)] border border-border",
+          "nx-item-icon border border-border",
           // A chequerboard behind the swatch so translucent colours read
           // correctly rather than blending into the row.
           "bg-[repeating-conic-gradient(var(--surface-3)_0%_25%,var(--surface)_0%_50%)] bg-[length:8px_8px]",
@@ -87,7 +87,7 @@ export function ItemIcon({
       >
         <div
           className="size-full rounded-[calc(var(--radius-sm)-1px)]"
-          style={{ background: item.meta.color }}
+          style={{ backgroundColor: item.meta.color }}
         />
       </div>
     );
@@ -98,13 +98,14 @@ export function ItemIcon({
   return (
     <div
       className={clsx(
-        "flex shrink-0 items-center justify-center rounded-[var(--radius-sm)]",
+        "nx-item-icon flex items-center justify-center",
         className,
       )}
+      data-kind={item.kind}
       style={{
         width: size,
         height: size,
-        color,
+        color: `color-mix(in srgb, ${color} 58%, var(--text))`,
         background: `color-mix(in oklch, ${color} 12%, transparent)`,
         boxShadow: `inset 0 0 0 1px color-mix(in oklch, ${color} 18%, transparent)`,
       }}

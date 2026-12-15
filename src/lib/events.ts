@@ -25,17 +25,27 @@ export const EVENTS = {
 export function on<T>(event: string, handler: (payload: T) => void): () => void {
   let unlisten: UnlistenFn | undefined;
   let cancelled = false;
+  const detach = (fn: UnlistenFn) => {
+    // Tauri types this callback as void, but the implementation also awaits
+    // IPC. A window being destroyed can no longer acknowledge unsubscribe.
+    void Promise.resolve(fn()).catch(() => {});
+  };
 
-  listen<T>(event, (e) => handler(e.payload)).then((fn) => {
+  listen<T>(event, (e) => {
+    if (!cancelled) handler(e.payload);
+  }).then((fn) => {
     if (cancelled) {
-      fn();
+      detach(fn);
       return;
     }
     unlisten = fn;
+  }).catch(() => {
+    if (!cancelled) console.warn(`Could not subscribe to ${event}`);
   });
 
   return () => {
+    if (cancelled) return;
     cancelled = true;
-    unlisten?.();
+    if (unlisten) detach(unlisten);
   };
 }

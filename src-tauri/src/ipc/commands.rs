@@ -46,23 +46,12 @@ pub fn get_item(state: St<'_>, id: i64, reveal: bool) -> Result<Item> {
     let conn = state.conn()?;
     let mut item = items::get(&conn, id)?;
 
-    if item.encrypted {
-        item.body = if reveal {
-            let cipher = items::cipher_of(&conn, id)?;
-            Some(state.decrypt(&cipher)?)
-        } else {
-            None
-        };
-    } else if item.body.is_none() {
-        if let Some(key) = &item.blob {
-            if !item.kind.is_binary() {
-                let bytes = state.blobs.get(key)?;
-                item.body = Some(String::from_utf8_lossy(&bytes).to_string());
-            }
-        }
+    // Merely moving focus in the preview must not bump recency or usage.
+    if (item.sensitive || item.encrypted) && !reveal {
+        item.body = None;
+    } else if !item.kind.is_binary() && (item.sensitive || item.encrypted || item.blob.is_some()) {
+        item.body = Some(paste::resolve_text(&state, &conn, &item)?);
     }
-
-    items::touch(&conn, id, "view", util::now_ms())?;
     Ok(item)
 }
 
@@ -72,12 +61,39 @@ pub fn get_image(state: St<'_>, id: i64) -> Result<String> {
     use base64::Engine;
     let conn = state.conn()?;
     let item = items::get(&conn, id)?;
+    if !item.kind.is_binary() || item.sensitive || item.encrypted {
+        return Err(Error::invalid("not a public image"));
+    }
     let key = item.blob.as_deref().ok_or(Error::NotFound)?;
     let bytes = state.blobs.get(key)?;
     Ok(format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     ))
+}
+
+/// Render only a thumbnail, enqueued off the UI thread and limited to two
+/// image decoders at a time even if more than one view asks simultaneously.
+#[tauri::command]
+pub async fn get_image_thumbnail(state: St<'_>, id: i64) -> Result<String> {
+    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let state = Arc::clone(state.inner());
+    let permit = DECODERS.acquire().await.map_err(|e| Error::other(e.to_string()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let key = {
+            let conn = state.conn()?;
+            let item = items::get(&conn, id)?;
+            if item.kind != crate::domain::Kind::Image || item.sensitive || item.encrypted {
+                return Err(Error::invalid("not a public image"));
+            }
+            item.blob.ok_or(Error::NotFound)?
+        };
+        let bytes = state.blobs.get_limited(&key, 32 * 1024 * 1024)?;
+        crate::infra::clipboard::reader::gallery_thumbnail(&bytes)
+    })
+    .await
+    .map_err(|error| Error::other(error.to_string()))?
 }
 
 #[tauri::command]
@@ -104,12 +120,9 @@ pub fn set_favorite(app: AppHandle, state: St<'_>, id: i64, favorite: bool) -> R
 
 #[tauri::command]
 pub fn update_item(app: AppHandle, state: St<'_>, id: i64, body: String) -> Result<Item> {
-    let conn = state.conn()?;
-    let existing = items::get(&conn, id)?;
-    let preview = capture::preview_for(existing.kind, &body);
-    items::update_body(&conn, id, &body, &preview, util::now_ms())?;
+    let updated = capture::edit_text(&state, id, body)?;
     events::history_changed(&app);
-    items::get(&conn, id)
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -172,13 +185,17 @@ pub fn use_item(
     id: i64,
     mode: paste::PasteMode,
 ) -> Result<()> {
-    // Hide the launcher before restoring focus, otherwise Windows will refuse
-    // the SetForegroundWindow call and the keystroke lands nowhere.
+    // Keep the launcher open on a failed lookup, decryption or clipboard
+    // write. Hide only after copying and before attempting to restore focus.
+    let target = state.last_focus();
+    paste::copy_to_clipboard(&state, id, mode)?;
     if state.settings().hide_after_paste {
         window::hide_launcher(&app);
     }
-    paste::paste_item(&state, id, mode)?;
     events::history_changed(&app);
+    if mode == paste::PasteMode::Paste {
+        platform::paste_into(target)?;
+    }
     Ok(())
 }
 
@@ -334,7 +351,8 @@ pub fn get_settings(state: St<'_>) -> Settings {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, state: St<'_>, settings: Settings) -> Result<Settings> {
     let previous = state.settings();
-    state.save_settings(settings.clone())?;
+    state.save_settings(settings)?;
+    let settings = state.settings();
 
     // Hotkeys and autostart are OS-level registrations; re-apply them whenever
     // the relevant setting actually changed.
@@ -405,15 +423,20 @@ pub fn vault_status(state: St<'_>) -> Result<VaultStatus> {
 #[tauri::command]
 pub fn vault_unlock(app: AppHandle, state: St<'_>, passphrase: Option<String>) -> Result<()> {
     let conn = state.conn()?;
+    let guard = state.vault_operation();
     let config = crate::config::load_vault(&conn)?.ok_or_else(|| Error::other("the vault is not set up"))?;
     let key = crypto::unlock(&config, passphrase.as_deref())?;
     state.set_vault_key(Some(key));
+    drop(guard);
+    drop(conn);
+    state.migrate_provider_key()?;
     let _ = app.emit(events::VAULT_STATE, true);
     Ok(())
 }
 
 #[tauri::command]
 pub fn vault_lock(app: AppHandle, state: St<'_>) {
+    let _guard = state.vault_operation();
     state.set_vault_key(None);
     let _ = app.emit(events::VAULT_STATE, false);
 }
@@ -430,6 +453,7 @@ pub fn vault_set_passphrase(
 ) -> Result<()> {
     let mut conn = state.conn()?;
 
+    let guard = state.vault_operation();
     let old_key = match crate::config::load_vault(&conn)? {
         Some(config) => Some(crypto::unlock(&config, current.as_deref())?),
         None => None,
@@ -439,6 +463,7 @@ pub fn vault_set_passphrase(
 
     let tx = conn.transaction()?;
     if let Some(old_key) = old_key {
+        crate::infra::credentials::rotate(&tx, &old_key, &new_key)?;
         let mut stmt = tx.prepare("SELECT id, cipher FROM items WHERE cipher IS NOT NULL")?;
         let rows: Vec<(i64, Vec<u8>)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -462,6 +487,9 @@ pub fn vault_set_passphrase(
     tx.commit()?;
 
     state.set_vault_key(Some(new_key));
+    drop(guard);
+    drop(conn);
+    state.migrate_provider_key()?;
     Ok(())
 }
 
@@ -485,15 +513,23 @@ pub async fn summarize_item(state: St<'_>, id: i64) -> Result<String> {
     let text = {
         let conn = state.conn()?;
         let item = items::get(&conn, id)?;
+        if item.sensitive || item.encrypted || item.kind.is_binary() {
+            return Err(Error::Ai("Protected and binary items cannot be summarized.".into()));
+        }
         paste::resolve_text(&state, &conn, &item)?
     };
 
     let summary = ai::apply(&state, &text, ai::Transform::Summarize).await?;
 
     let conn = state.conn()?;
+    if crate::domain::classify::detect_secret(&summary).is_some() {
+        return Err(Error::Ai("Skipped a summary containing sensitive text.".into()));
+    }
+    let hash = util::hash_bytes(text.trim_end().as_bytes());
     items::patch_meta(
         &conn,
         id,
+        &hash,
         &crate::domain::Meta { summary: Some(summary.clone()), ..Default::default() },
     )?;
     Ok(summary)
@@ -521,9 +557,14 @@ pub fn create_backup(state: St<'_>, path: String) -> Result<u64> {
 }
 
 #[tauri::command]
-pub fn restore_backup(state: St<'_>, path: String) -> Result<String> {
-    let archived = backup::restore(&state, std::path::Path::new(&path))?;
-    Ok(archived.to_string_lossy().to_string())
+pub async fn restore_backup(state: St<'_>, path: String) -> Result<String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let pending = backup::restore(&state, std::path::Path::new(&path))?;
+        Ok(pending.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|error| Error::other(error.to_string()))?
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +745,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         list_items,
         get_item,
         get_image,
+        get_image_thumbnail,
         get_stats,
         set_pinned,
         set_favorite,

@@ -1,7 +1,7 @@
 {
   "name": "nexus-clipboard",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "AGPL-3.0-only",
   "type": "module",
   "description": "Nexus Clipboard — a god-level clipboard manager",
@@ -13,9 +13,10 @@
     "app:dev": "tauri dev",
     "app:build": "tauri build",
     "typecheck": "tsc --noEmit",
+    "test:frontend": "node --test scripts/qa/frontend-logic.test.mjs",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "test:smoke": "powershell -ExecutionPolicy Bypass -File scripts/smoke.ps1",
-    "test:startup": "powershell -ExecutionPolicy Bypass -File scripts/verify-startup.ps1",
+    "test:smoke": "pwsh -NoProfile -STA -File scripts/smoke.ps1",
+    "test:startup": "pwsh -NoProfile -STA -File scripts/verify-startup.ps1",
     "test:encryption": "node scripts/verify-encryption.mjs",
     "db:inspect": "node scripts/inspect-db.mjs",
     "icon": "node scripts/make-icon.mjs src-tauri/icons/source.png && tauri icon src-tauri/icons/source.png -o src-tauri/icons"

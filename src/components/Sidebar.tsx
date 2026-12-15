@@ -12,6 +12,11 @@ import {
   Clock,
   Code2,
   Files,
+  FileText,
+  Folder,
+  Hash,
+  Mail,
+  Phone,
   FolderPlus,
   Image as ImageIcon,
   Inbox,
@@ -29,19 +34,16 @@ import {
 import type { ComponentType, ReactNode } from "react";
 import { useState } from "react";
 
+import { Brand } from "@/components/Brand";
+import { OrganizeButton, OrganizerDialog } from "@/components/Organizer";
 import {
   Badge,
-  Button,
-  Dialog,
   IconButton,
-  Input,
   SectionLabel,
   Tooltip,
 } from "@/components/ui";
-import * as api from "@/lib/api";
-import { appName, count } from "@/lib/format";
+import { appName, count, kindLabel } from "@/lib/format";
 import type { Kind, SmartFilter } from "@/lib/types";
-import { errorMessage } from "@/lib/types";
 import { useApp } from "@/store/app";
 
 const FILTERS: Array<{
@@ -66,6 +68,11 @@ const KIND_ICONS: Partial<Record<Kind, ComponentType<{ className?: string }>>> =
   json: Braces,
   image: ImageIcon,
   files: Files,
+  rich: FileText,
+  color: Hash,
+  email: Mail,
+  phone: Phone,
+  secret: KeyRound,
 };
 
 export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
@@ -78,18 +85,17 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
   const toggleTag = useApp((s) => s.toggleTag);
   const setCollection = useApp((s) => s.setCollection);
   const setQuery = useApp((s) => s.setQuery);
-  const reloadReference = useApp((s) => s.reloadReference);
-  const toast = useApp((s) => s.toast);
 
   const [showKinds, setShowKinds] = useState(true);
   const [showApps, setShowApps] = useState(false);
   const [newCollection, setNewCollection] = useState(false);
 
   return (
-    <nav className="flex h-full w-full flex-col bg-bg-subtle">
-      <div className="scroll-area min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+    <nav aria-label="Clipboard library" className="nx-nav">
+      <Brand />
+      <div className="nx-rail scroll-area">
         {/* Smart filters ------------------------------------------------- */}
-        <div className="pt-2">
+        <div className="nx-filters">
           {FILTERS.map((filter) => {
             const active = query.filter === filter.value && query.collection == null;
             const n = filter.countKey ? (stats?.[filter.countKey] as number | undefined) : undefined;
@@ -107,9 +113,11 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
         </div>
 
         {/* Collections --------------------------------------------------- */}
-        <div className="flex items-center justify-between pr-1">
+        <div className="nx-nav-label flex items-center justify-between pr-1">
           <SectionLabel>Collections</SectionLabel>
-          <Tooltip label="New collection">
+          <div className="flex items-center">
+            <OrganizeButton />
+            <Tooltip label="New collection">
             <IconButton
               aria-label="New collection"
               size="xs"
@@ -117,7 +125,8 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
               onClick={() => setNewCollection(true)}
               icon={<Plus className="size-3" />}
             />
-          </Tooltip>
+            </Tooltip>
+          </div>
         </div>
 
         {collections.length === 0 ? (
@@ -129,17 +138,14 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
             )}
           >
             <FolderPlus className="size-3.5" />
-            Create your first
+            Create a collection
           </button>
         ) : (
           collections.map((collection) => (
             <NavItem
               key={collection.id}
               icon={
-                <span
-                  className="size-2 rounded-[3px]"
-                  style={{ background: collection.color }}
-                />
+                <Folder style={{ color: `color-mix(in srgb, ${collection.color} 65%, var(--text))` }} />
               }
               label={collection.name}
               active={query.collection === collection.id}
@@ -152,7 +158,7 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
         )}
 
         {/* Types --------------------------------------------------------- */}
-        <Disclosure
+        {(stats?.by_kind.length ?? 0) > 0 && <Disclosure
           label="Types"
           open={showKinds}
           onToggle={() => setShowKinds((v) => !v)}
@@ -163,14 +169,14 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
               <NavItem
                 key={kind}
                 icon={<Icon className="size-3.5" />}
-                label={kind === "json" ? "JSON" : kind[0]!.toUpperCase() + kind.slice(1)}
+                label={kindLabel(kind)}
                 active={query.kinds.includes(kind)}
                 badge={count(n)}
                 onClick={() => toggleKind(kind)}
               />
             );
           })}
-        </Disclosure>
+        </Disclosure>}
 
         {/* Tags ---------------------------------------------------------- */}
         {tags.length > 0 && (
@@ -183,12 +189,13 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
                   <button
                     key={tag.id}
                     onClick={() => toggleTag(tag.id)}
+                    aria-pressed={active}
                     className={clsx(
-                      "rounded-full px-1.5 py-px text-[10.5px] font-medium transition-all",
-                      active ? "ring-1" : "opacity-70 hover:opacity-100",
+                      "nx-nav-tag rounded-full font-medium transition-all",
+                      active ? "ring-1" : "hover:brightness-110",
                     )}
                     style={{
-                      color: tag.color,
+                      color: `color-mix(in srgb, ${tag.color} 38%, var(--text))`,
                       background: `color-mix(in oklch, ${tag.color} ${active ? 22 : 12}%, transparent)`,
                       boxShadow: active
                         ? `inset 0 0 0 1px color-mix(in oklch, ${tag.color} 45%, transparent)`
@@ -226,7 +233,7 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
       </div>
 
       {/* Footer ----------------------------------------------------------- */}
-      <div className="border-t border-border px-2 py-2">
+      <div className="nx-nav-footer">
         <NavItem
           icon={<Settings2 className="size-3.5" />}
           label="Settings"
@@ -234,15 +241,7 @@ export function Sidebar({ onOpenSettings }: { onOpenSettings: () => void }) {
         />
       </div>
 
-      <NewCollectionDialog
-        open={newCollection}
-        onClose={() => setNewCollection(false)}
-        onCreated={async () => {
-          await reloadReference();
-          toast("Collection created", "success");
-        }}
-        onError={(e) => toast(errorMessage(e), "error")}
-      />
+      {newCollection && <OrganizerDialog newCollection onClose={() => setNewCollection(false)} />}
     </nav>
   );
 }
@@ -265,25 +264,15 @@ function NavItem({
   return (
     <button
       onClick={onClick}
-      className={clsx(
-        "group mx-1 flex w-[calc(100%-8px)] items-center gap-2 rounded-[var(--radius-sm)]",
-        "px-2 py-[5px] text-left text-[12.5px] transition-colors duration-100",
-        active
-          ? "bg-[color-mix(in_oklch,var(--accent)_15%,transparent)] font-medium text-text"
-          : "text-text-muted hover:bg-surface-2 hover:text-text",
-      )}
+      aria-pressed={active}
+      className="nx-nav-item"
     >
-      <span
-        className={clsx(
-          "flex size-3.5 shrink-0 items-center justify-center",
-          active ? "text-[var(--accent)]" : "text-text-faint group-hover:text-text-muted",
-        )}
-      >
+      <span className="nx-nav-glyph">
         {icon}
       </span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {badge && (
-        <span className="shrink-0 text-[10.5px] tabular-nums text-text-faint">{badge}</span>
+        <span className="nx-nav-count">{badge}</span>
       )}
     </button>
   );
@@ -304,8 +293,9 @@ function Disclosure({
     <>
       <button
         onClick={onToggle}
+        aria-expanded={open}
         className={clsx(
-          "flex w-full items-center gap-1 px-2 pb-1 pt-3",
+          "nx-nav-label flex w-full items-center gap-1 px-2 pb-1 pt-3",
           "text-[10.5px] font-semibold uppercase tracking-wider text-text-faint",
           "transition-colors hover:text-text-muted",
         )}
@@ -317,91 +307,6 @@ function Disclosure({
       </button>
       {open && children}
     </>
-  );
-}
-
-const COLLECTION_COLORS = [
-  "#6366f1",
-  "#8b5cf6",
-  "#ec4899",
-  "#f43f5e",
-  "#f59e0b",
-  "#10b981",
-  "#06b6d4",
-  "#3b82f6",
-];
-
-function NewCollectionDialog({
-  open,
-  onClose,
-  onCreated,
-  onError,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onCreated: () => void;
-  onError: (e: unknown) => void;
-}) {
-  const [name, setName] = useState("");
-  const [color, setColor] = useState(COLLECTION_COLORS[0]!);
-  const [busy, setBusy] = useState(false);
-
-  const submit = async () => {
-    if (!name.trim() || busy) return;
-    setBusy(true);
-    try {
-      await api.createCollection(name.trim(), "folder", color);
-      setName("");
-      onCreated();
-      onClose();
-    } catch (e) {
-      onError(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title="New collection"
-      description="Group related entries so they stay together and survive automatic cleanup."
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="primary" onClick={submit} loading={busy} disabled={!name.trim()}>
-            Create
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-3 pb-2">
-        <Input
-          autoFocus
-          placeholder="Collection name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && submit()}
-        />
-        <div className="flex items-center gap-1.5">
-          {COLLECTION_COLORS.map((c) => (
-            <button
-              key={c}
-              onClick={() => setColor(c)}
-              aria-label={`Colour ${c}`}
-              className={clsx(
-                "size-5 rounded-full transition-transform",
-                color === c ? "scale-110 ring-2 ring-offset-2 ring-offset-surface" : "hover:scale-105",
-              )}
-              style={{ background: c, ...(color === c ? { boxShadow: `0 0 0 2px ${c}` } : {}) }}
-            />
-          ))}
-        </div>
-      </div>
-    </Dialog>
   );
 }
 

@@ -99,6 +99,21 @@ pub fn insert(conn: &Connection, item: &NewItem, cipher: Option<&[u8]>, now: i64
         .optional()?;
 
     if let Some(id) = existing {
+        // A copy while locked stores a masked-only row. An unlocked re-copy
+        // must fill that row instead of permanently losing the payload. Never
+        // replace a usable cipher with unencrypted text or a locked capture.
+        if item.sensitive && (cipher.is_some() || item.body.is_some()) {
+            conn.execute(
+                "UPDATE items SET kind = 'secret', sensitive = 1, preview = ?2,
+                        body = ?3, cipher = ?4, encrypted = ?5, bytes = ?6,
+                        meta = ?7, blob = NULL, source_title = NULL
+                 WHERE id = ?1 AND encrypted = 0",
+                params![
+                    id, item.preview, item.body.as_deref().filter(|_| cipher.is_none()),
+                    cipher, cipher.is_some(), item.bytes, serde_json::to_string(&item.meta)?,
+                ],
+            )?;
+        }
         conn.execute(
             "UPDATE items
                 SET updated_at = ?2,
@@ -106,7 +121,7 @@ pub fn insert(conn: &Connection, item: &NewItem, cipher: Option<&[u8]>, now: i64
                     use_count = use_count + 1,
                     -- Later captures often carry better source info.
                     source_app = COALESCE(?3, source_app),
-                    source_title = COALESCE(?4, source_title)
+                    source_title = CASE WHEN sensitive OR encrypted THEN NULL ELSE COALESCE(?4, source_title) END
               WHERE id = ?1",
             params![id, now, item.source_app, item.source_title],
         )?;
@@ -143,6 +158,19 @@ pub fn insert(conn: &Connection, item: &NewItem, cipher: Option<&[u8]>, now: i64
     )?;
 
     Ok(Captured::Inserted(conn.last_insert_rowid()))
+}
+
+/// Select the actual previous copy, not the second visually pinned row.
+/// Never substitute another item when the user's previous copy is protected.
+pub fn quick_paste_target(conn: &Connection) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT id FROM (
+            SELECT id, sensitive, encrypted FROM items WHERE deleted_at IS NULL
+            ORDER BY updated_at DESC, id DESC LIMIT 1 OFFSET 1
+         ) WHERE sensitive = 0 AND encrypted = 0",
+        [],
+        |r| r.get(0),
+    ).optional()?)
 }
 
 /// Fetch one item with its full payload and tags.
@@ -189,22 +217,36 @@ pub fn set_favorite(conn: &Connection, id: i64, favorite: bool) -> Result<()> {
     Ok(())
 }
 
-/// Replace the text payload of an item (used by the inline editor and by AI
-/// transforms). Preview and FTS follow automatically via triggers.
-pub fn update_body(conn: &Connection, id: i64, body: &str, preview: &str, now: i64) -> Result<()> {
-    let encrypted: i64 = conn.query_row("SELECT encrypted FROM items WHERE id = ?1", params![id], |r| r.get(0))?;
-    if encrypted != 0 {
-        return Err(Error::invalid("cannot edit an encrypted item in place"));
-    }
-    conn.execute(
-        "UPDATE items SET body = ?2, preview = ?3, bytes = ?4, updated_at = ?5 WHERE id = ?1",
-        params![id, body, preview, body.len() as i64, now],
+/// Atomically replace a text payload with its reclassified representation.
+/// Do not overwrite a protected item if another writer changed it meanwhile.
+pub fn replace_text(
+    conn: &Connection,
+    id: i64,
+    item: &NewItem,
+    cipher: Option<&[u8]>,
+    now: i64,
+) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE items SET kind = ?2, preview = ?3, body = ?4, blob = ?5, bytes = ?6,
+                hash = ?7, meta = ?8, sensitive = ?9, cipher = ?10, encrypted = ?11,
+                updated_at = ?12, source_title = CASE WHEN ?9 THEN NULL ELSE source_title END
+         WHERE id = ?1 AND sensitive = 0 AND encrypted = 0 AND deleted_at IS NULL
+           AND kind NOT IN ('image', 'files')
+           AND NOT EXISTS (SELECT 1 FROM items WHERE id <> ?1 AND hash = ?7 AND deleted_at IS NULL)",
+        params![
+            id, item.kind.as_str(), item.preview, item.body.as_deref().filter(|_| cipher.is_none()),
+            item.blob, item.bytes, item.hash, serde_json::to_string(&item.meta)?,
+            item.sensitive, cipher, cipher.is_some(), now,
+        ],
     )?;
+    if changed == 0 {
+        return Err(Error::invalid("item is unavailable or an identical item already exists"));
+    }
     Ok(())
 }
 
 /// Merge new fields into an item's `meta` JSON without clobbering the rest.
-pub fn patch_meta(conn: &Connection, id: i64, patch: &Meta) -> Result<()> {
+pub fn patch_meta(conn: &Connection, id: i64, hash: &str, patch: &Meta) -> Result<()> {
     let current: String = conn.query_row("SELECT meta FROM items WHERE id = ?1", params![id], |r| r.get(0))?;
     let mut merged: Meta = serde_json::from_str(&current).unwrap_or_default();
 
@@ -221,10 +263,16 @@ pub fn patch_meta(conn: &Connection, id: i64, patch: &Meta) -> Result<()> {
         merged.host = patch.host.clone();
     }
 
-    conn.execute(
-        "UPDATE items SET meta = ?2 WHERE id = ?1",
-        params![id, serde_json::to_string(&merged)?],
+    // A slow AI response must not restore stale metadata or write a
+    // plaintext summary onto an item that was edited into a secret.
+    let changed = conn.execute(
+        "UPDATE items SET meta = ?2 WHERE id = ?1 AND hash = ?3 AND meta = ?4
+           AND encrypted = 0 AND sensitive = 0 AND deleted_at IS NULL",
+        params![id, serde_json::to_string(&merged)?, hash, current],
     )?;
+    if changed == 0 {
+        return Err(Error::invalid("item changed during summarization"));
+    }
     Ok(())
 }
 
@@ -331,32 +379,13 @@ fn sort_column(sort: SortBy) -> &'static str {
     }
 }
 
-fn compile(q: &Query, cols: &str, for_count: bool) -> Result<Compiled> {
+fn compile(q: &Query, plan: &search::Plan, cols: &str, for_count: bool) -> Result<Compiled> {
     let sort = q.effective_sort();
     let mut args: Vec<Box<dyn ToSql>> = Vec::new();
     let mut wheres: Vec<String> = Vec::new();
     let mut joins = String::new();
 
-    // --- full-text ---------------------------------------------------------
-    let searching = if q.is_searching() {
-        match search::build(&q.text) {
-            Some(expr) => {
-                joins.push_str(" JOIN items_fts f ON f.rowid = i.id");
-                wheres.push("items_fts MATCH ?".into());
-                args.push(Box::new(expr));
-                true
-            }
-            None => false,
-        }
-    } else {
-        false
-    };
-
     // --- smart filter ------------------------------------------------------
-    match q.filter {
-        SmartFilter::Trash => wheres.push("i.deleted_at IS NOT NULL".into()),
-        _ => wheres.push("i.deleted_at IS NULL".into()),
-    }
     match q.filter {
         SmartFilter::All | SmartFilter::Trash => {}
         SmartFilter::Pinned => wheres.push("i.pinned = 1".into()),
@@ -398,31 +427,107 @@ fn compile(q: &Query, cols: &str, for_count: bool) -> Result<Compiled> {
 
     // --- tags (AND semantics: an item must carry every selected tag) --------
     if !q.tags.is_empty() {
-        let ph = placeholders(q.tags.len());
-        wheres.push(format!(
-            "(SELECT COUNT(DISTINCT tag_id) FROM item_tags WHERE item_id = i.id AND tag_id IN ({ph})) = ?"
-        ));
-        for t in &q.tags {
-            args.push(Box::new(*t));
+        let mut tags = q.tags.clone();
+        tags.sort_unstable();
+        tags.dedup();
+        // Use the tag index once instead of probing it for every history row.
+        // (item_id, tag_id) is unique, so COUNT(*) counts distinct tags.
+        if tags.len() == 1 {
+            joins.push_str(" JOIN item_tags it ON it.item_id = i.id");
+            wheres.push("it.tag_id = ?".into());
+            args.push(Box::new(tags[0]));
+        } else {
+            let ph = placeholders(tags.len());
+            wheres.push(format!(
+                "i.id IN (SELECT item_id FROM item_tags WHERE tag_id IN ({ph})
+                          GROUP BY item_id HAVING COUNT(*) = ?)"
+            ));
+            for t in &tags {
+                args.push(Box::new(*t));
+            }
+            args.push(Box::new(tags.len() as i64));
         }
-        args.push(Box::new(q.tags.len() as i64));
     }
 
     // --- collection --------------------------------------------------------
     if let Some(cid) = q.collection {
-        joins.push_str(" JOIN item_collections ic ON ic.item_id = i.id AND ic.collection_id = ?");
+        // JOIN appears before WHERE in SQL. Keep the parameter in WHERE so
+        // its position matches the bind order of all preceding filters.
+        joins.push_str(" JOIN item_collections ic ON ic.item_id = i.id");
+        wheres.push("ic.collection_id = ?".into());
         args.push(Box::new(cid));
     }
 
-    let where_clause = if wheres.is_empty() {
-        String::new()
+    // --- full text + live/trash scope -------------------------------------
+    let expression = &plan.expression;
+    let searching = matches!(expression, Some(search::Expression::Match(_)));
+    let ranked = searching && sort == SortBy::Relevance;
+    if !plan.literals.is_empty() || matches!(expression, Some(search::Expression::Exclude(_))) {
+        // FTS omits protected content. The literal path must never probe a
+        // masked preview, disabled-encryption secret, or its payload either.
+        wheres.push("i.sensitive = 0 AND i.encrypted = 0".into());
+    }
+    for literal in &plan.literals {
+        // Do not use LIKE: '%' and '_' are literal clipboard characters.
+        // Positive words still narrow the candidates in FTS; a symbols-only
+        // search has no indexable tokens so it checks eligible text directly.
+        let mut checks = Vec::new();
+        for form in &literal.forms {
+            let text = if form.bytes().any(|b| b.is_ascii_alphabetic()) {
+                "lower(COALESCE(i.body, i.preview))"
+            } else {
+                "COALESCE(i.body, i.preview)"
+            };
+            checks.push(format!("instr({text}, ?) > 0"));
+            args.push(Box::new(form.clone()));
+        }
+        let not = if literal.exclude { "NOT " } else { "" };
+        wheres.push(format!("{not}({})", checks.join(" OR ")));
+    }
+    if for_count && q.filter == SmartFilter::All && wheres.is_empty() && expression.is_none() {
+        // SQLite's unfiltered COUNT has a fast B-tree path. Only the small
+        // partial trash index needs a predicate scan.
+        return Ok(Compiled {
+            sql: "SELECT (SELECT COUNT(*) FROM items) -
+                         (SELECT COUNT(*) FROM items WHERE deleted_at IS NOT NULL)".into(),
+            args,
+        });
+    }
+    // A plain search can count and rank directly in FTS. Check against the
+    // partial trash index instead of fetching every matching history row.
+    let index_only = searching
+        && (ranked || for_count)
+        && q.filter == SmartFilter::All
+        && wheres.is_empty();
+    let (from, row_id) = if index_only {
+        wheres.push("f.rowid NOT IN (SELECT id FROM items WHERE deleted_at IS NOT NULL)".into());
+        ("items_fts f".to_owned(), "f.rowid")
     } else {
-        format!(" WHERE {}", wheres.join(" AND "))
+        match q.filter {
+            SmartFilter::Trash => wheres.push("i.deleted_at IS NOT NULL".into()),
+            _ => wheres.push("i.deleted_at IS NULL".into()),
+        }
+        if searching {
+            joins.push_str(" JOIN items_fts f ON f.rowid = i.id");
+        }
+        (format!("items i{joins}"), "i.id")
     };
+    match expression {
+        Some(search::Expression::Match(expr)) => {
+            wheres.push("items_fts MATCH ?".into());
+            args.push(Box::new(expr.clone()));
+        }
+        Some(search::Expression::Exclude(expr)) => {
+            wheres.push("i.id NOT IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)".into());
+            args.push(Box::new(expr.clone()));
+        }
+        None => {}
+    }
+    let mut where_clause = format!(" WHERE {}", wheres.join(" AND "));
 
     if for_count {
         return Ok(Compiled {
-            sql: format!("SELECT COUNT(*) FROM items i{joins}{where_clause}"),
+            sql: format!("SELECT COUNT(*) FROM {from}{where_clause}"),
             args,
         });
     }
@@ -431,41 +536,51 @@ fn compile(q: &Query, cols: &str, for_count: bool) -> Result<Compiled> {
     // Pinned items float to the top of every view except the explicit trash and
     // pinned views, where that would be meaningless.
     let pin_first = !matches!(q.filter, SmartFilter::Trash | SmartFilter::Pinned) && !searching;
-    let limit = q.effective_limit();
-    let mut where_clause = where_clause;
-
-    // Relevance ordering paginates with OFFSET rather than a keyset cursor.
-    //
-    // A keyset needs the sort key of the last row, and bm25's rank is computed
-    // per query — it is not a column we can carry back and compare against on
-    // the next request. OFFSET is the right trade-off here precisely because a
-    // relevance page is already bounded by the FTS match: we are stepping
-    // through the handful of rows that matched, not through the whole history.
-    // The timeline, which really is unbounded, keeps its keyset cursor below.
-    let (order, suffix) = if sort == SortBy::Relevance && searching {
-        let offset = q.cursor.map(|c| c.key.max(0)).unwrap_or(0);
-        (
-            "ORDER BY bm25(items_fts) ASC, i.id DESC".to_string(),
-            format!("LIMIT {limit} OFFSET {offset}"),
+    let limit = q.effective_limit() + 1; // one-row lookahead, not an empty final request
+    let sql = if ranked {
+        if let Some(cur) = &q.cursor {
+            let score = cur
+                .rank
+                .as_deref()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| Error::invalid("invalid relevance cursor; restart the search"))?;
+            // BM25 ranks better matches lower; tied ids run in reverse order.
+            where_clause.push_str(&format!(" AND (bm25(items_fts), -{row_id}) > (?, -?)"));
+            args.push(Box::new(score));
+            args.push(Box::new(cur.id));
+        }
+        // Keep only scores and ids in SQLite's sorter. Metadata (including
+        // thumbnails) is read for the page, not for every matching row.
+        format!(
+            "WITH page AS MATERIALIZED (
+                SELECT {row_id} AS id, bm25(items_fts) AS match_rank
+                FROM {from}{where_clause}
+                ORDER BY match_rank ASC, {row_id} DESC LIMIT {limit}
+             )
+             SELECT {cols}, page.match_rank FROM page JOIN items i ON i.id = page.id
+             ORDER BY page.match_rank ASC, i.id DESC"
         )
     } else {
         let col = sort_column(sort);
         let pin = if pin_first { "i.pinned DESC, " } else { "" };
 
-        if let Some(cur) = q.cursor {
-            if where_clause.is_empty() {
-                where_clause = " WHERE 1=1".into();
+        if let Some(cur) = &q.cursor {
+            if pin_first {
+                where_clause.push_str(&format!(" AND (i.pinned, {col}, i.id) < (?, ?, ?)"));
+                args.push(Box::new(cur.pinned));
+            } else {
+                where_clause.push_str(&format!(" AND ({col}, i.id) < (?, ?)"));
             }
-            where_clause.push_str(&format!(" AND ({col} < ? OR ({col} = ? AND i.id < ?))"));
-            args.push(Box::new(cur.key));
             args.push(Box::new(cur.key));
             args.push(Box::new(cur.id));
         }
 
-        (format!("ORDER BY {pin}{col} DESC, i.id DESC"), format!("LIMIT {limit}"))
+        format!(
+            "SELECT {cols}, NULL AS match_rank FROM {from}{where_clause}
+             ORDER BY {pin}{col} DESC, i.id DESC LIMIT {limit}"
+        )
     };
-
-    let sql = format!("SELECT {cols} FROM items i{joins}{where_clause} {order} {suffix}");
 
     Ok(Compiled { sql, args })
 }
@@ -476,58 +591,102 @@ fn compile(q: &Query, cols: &str, for_count: bool) -> Result<Compiled> {
 
 /// Run a list query and return one page plus its next cursor.
 pub fn list(conn: &Connection, q: &Query) -> Result<Page<Item>> {
-    let compiled = compile(q, LIST_COLS, false)?;
-    let mut stmt = conn.prepare_cached(&compiled.sql)?;
-    let items: Vec<Item> = stmt
-        .query_map(
-            params_from_iter(compiled.args.iter().map(|b| b.as_ref())),
-            map_row,
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
-
-    let sort = q.effective_sort();
+    let plan = search::plan(&q.text);
+    let compiled = compile(q, &plan, LIST_COLS, false)?;
     let limit = q.effective_limit() as usize;
-
-    // Only emit a cursor when the page was full; a short page is the end.
-    let next = if items.len() == limit {
-        if sort == SortBy::Relevance && q.is_searching() {
-            // Relevance pages by OFFSET, so the cursor carries a row count
-            // rather than a sort key. `id` is unused in this mode.
-            let consumed = q.cursor.map(|c| c.key.max(0)).unwrap_or(0) + items.len() as i64;
-            Some(Cursor { key: consumed, id: 0 })
-        } else {
-            items.last().map(|last| Cursor {
-                key: match sort {
-                    SortBy::Recent | SortBy::Relevance => last.updated_at,
-                    SortBy::Created => last.created_at,
-                    SortBy::Frequency => last.use_count,
-                    SortBy::Size => last.bytes,
-                },
-                id: last.id,
-            })
+    let mut items = Vec::with_capacity(limit);
+    let mut next = None;
+    {
+        let mut stmt = conn.prepare_cached(&compiled.sql)?;
+        let mut rows = stmt.query(params_from_iter(compiled.args.iter().map(|b| b.as_ref())))?;
+        while let Some(row) = rows.next()? {
+            let item = map_row(row)?;
+            if items.len() + 1 == limit {
+                // Read the rank returned by SQLite, not a recalculated or
+                // rounded score. Literal-only queries produce NULL here.
+                let rank = row.get::<_, Option<f64>>("match_rank")?;
+                if rows.next()?.is_some() {
+                    next = Some(Cursor {
+                        key: match q.effective_sort() {
+                            SortBy::Recent | SortBy::Relevance => item.updated_at,
+                            SortBy::Created => item.created_at,
+                            SortBy::Frequency => item.use_count,
+                            SortBy::Size => item.bytes,
+                        },
+                        id: item.id,
+                        pinned: item.pinned,
+                        rank: rank.map(|value| value.to_string()),
+                    });
+                }
+                items.push(item);
+                break;
+            }
+            items.push(item);
         }
-    } else {
-        None
-    };
+    }
 
-    // Counting is a full scan, so it is only worth doing for the first page.
-    let total = if q.cursor.is_none() {
-        let counted = compile(q, "", true)?;
+    // Only count on the first page, and never re-run a search whose complete
+    // result fit in that page.
+    let total = if q.cursor.is_some() {
+        None
+    } else if next.is_none() {
+        Some(items.len() as i64)
+    } else {
+        let counted = compile(q, &plan, "", true)?;
         let mut stmt = conn.prepare_cached(&counted.sql)?;
         let n: i64 = stmt.query_row(
             params_from_iter(counted.args.iter().map(|b| b.as_ref())),
             |r| r.get(0),
         )?;
         Some(n)
-    } else {
-        None
     };
 
-    let mut items = items;
+    attach_excerpts(conn, &plan, &mut items)?;
     attach_tags(conn, &mut items)?;
 
     Ok(Page { items, next, total })
+}
+
+/// A matching body can be much longer than the saved preview. Explain the hit
+/// in the row without changing the stored preview or sending bodies over IPC.
+fn attach_excerpts(conn: &Connection, plan: &search::Plan, items: &mut [Item]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let Some(focus) = plan.focus() else { return Ok(()) };
+    let mut missing = std::collections::HashMap::new();
+    for item in items {
+        if item.sensitive || item.encrypted {
+            continue;
+        }
+        if let Some(hit) = focus.find(&item.preview) {
+            if item.preview[..hit.start()].chars().count() > 20 {
+                item.preview = search::excerpt(&item.preview, hit.start());
+            }
+        } else {
+            missing.insert(item.id, item);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // Only read the few bodies whose preview didn't contain the hit, one at a
+    // time, and only for the bounded page of results.
+    let sql = format!(
+        "SELECT id, body FROM items WHERE sensitive = 0 AND encrypted = 0
+         AND body IS NOT NULL AND id IN ({})",
+        placeholders(missing.len())
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(missing.keys()))?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let text: String = row.get(1)?;
+        if let (Some(item), Some(hit)) = (missing.get_mut(&id), focus.find(&text)) {
+            item.preview = search::excerpt(&text, hit.start());
+        }
+    }
+    Ok(())
 }
 
 /// Bulk-load tags for a page in one query rather than N.
@@ -652,9 +811,11 @@ pub fn expired(conn: &Connection, cutoff: i64, limit: u32) -> Result<Vec<i64>> {
 /// Oldest ids beyond a maximum row count, for the "keep at most N" policy.
 pub fn overflow(conn: &Connection, max_items: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id FROM items
-          WHERE deleted_at IS NULL AND pinned = 0 AND favorite = 0
-          ORDER BY updated_at DESC
+        "SELECT i.id FROM items i
+          WHERE i.deleted_at IS NULL AND i.pinned = 0 AND i.favorite = 0
+            AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = i.id)
+            AND NOT EXISTS (SELECT 1 FROM item_collections WHERE item_id = i.id)
+          ORDER BY i.updated_at DESC, i.id DESC
           LIMIT -1 OFFSET ?1",
     )?;
     let ids = stmt
@@ -704,6 +865,34 @@ mod tests {
             source_title: None,
             sensitive: false,
         }
+    }
+
+    #[test]
+    fn quick_paste_ignores_visual_pin_order_and_fails_closed_for_a_secret() {
+        let pool = db::open_memory().unwrap();
+        let conn = pool.get().unwrap();
+        let pinned = insert(&conn, &sample("a", Kind::Text, "pinned"), None, 10).unwrap().id();
+        set_pinned(&conn, pinned, true).unwrap();
+        let previous = insert(&conn, &sample("b", Kind::Text, "previous"), None, 20).unwrap().id();
+        insert(&conn, &sample("c", Kind::Text, "current"), None, 30).unwrap();
+        assert_eq!(quick_paste_target(&conn).unwrap(), Some(previous));
+        conn.execute("UPDATE items SET sensitive = 1 WHERE id = ?1", [previous]).unwrap();
+        assert_eq!(quick_paste_target(&conn).unwrap(), None);
+    }
+
+    #[test]
+    fn overflow_preserves_tagged_and_collected_items() {
+        let pool = db::open_memory().unwrap();
+        let conn = pool.get().unwrap();
+        let mut ids = Vec::new();
+        for i in 1..=4 {
+            ids.push(insert(&conn, &sample(&i.to_string(), Kind::Text, "item"), None, i).unwrap().id());
+        }
+        let tag = db::meta::upsert_tag(&conn, "saved", "#fff", 1).unwrap();
+        db::meta::tag_items(&conn, &ids[..1], tag.id).unwrap();
+        let folder = db::meta::create_collection(&conn, "folder", "", "#fff", 1).unwrap();
+        db::meta::add_to_collection(&conn, &ids[1..2], folder.id).unwrap();
+        assert_eq!(overflow(&conn, 1).unwrap(), vec![ids[2]]);
     }
 
     #[test]

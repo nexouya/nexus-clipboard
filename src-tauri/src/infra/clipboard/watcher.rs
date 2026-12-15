@@ -9,9 +9,11 @@
 //! selection, matching CopyQ behavior) via native XFixes events on X11,
 //! with adaptive, push-driven Wayland monitoring.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 /// What the watcher reports. The payload is read on the consumer side so the
@@ -27,7 +29,7 @@ pub struct ClipboardChanged {
 pub struct WatcherHandle {
     running: Arc<AtomicBool>,
     /// Sequence numbers we produced ourselves, so our own writes are ignored.
-    self_write: Arc<AtomicU32>,
+    self_write: Arc<Mutex<Option<u32>>>,
     paused: Arc<AtomicBool>,
 }
 
@@ -35,20 +37,47 @@ impl WatcherHandle {
     /// Suspend capture without tearing down the listener.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+        if paused {
+            *self.self_write.lock() = None;
+        }
     }
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
 
-    /// Called immediately before the app writes to the clipboard itself.
-    ///
-    /// Re-copying an item from the history must not create a second entry, and
-    /// the cheapest way to tell "us" from "them" is the sequence number the OS
-    /// assigns to the write we are about to make.
-    pub fn expect_self_write(&self) {
-        self.self_write
-            .store(crate::infra::platform::sequence_number().wrapping_add(1), Ordering::SeqCst);
+    /// Serialize writes with event filtering. Windows may increment the
+    /// sequence more than once per rich write, so record the final counter,
+    /// not a predicted counter. Linux uses one watcher-generated event id.
+    pub fn write_clipboard(
+        &self,
+        write: impl FnOnce() -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
+        let mut expected = self.self_write.lock();
+        #[cfg(not(windows))]
+        let seq = crate::infra::platform::sequence_number().wrapping_add(1);
+
+        let result = write();
+
+        #[cfg(windows)]
+        let seq = crate::infra::platform::sequence_number();
+        *expected = (result.is_ok() && !self.is_paused()).then_some(seq);
+        result
+    }
+
+    fn is_echo(&self, sequence: u32) -> bool {
+        let mut expected = self.self_write.lock();
+        let matched = *expected == Some(sequence);
+        // Windows may post multiple notifications for the same final value.
+        // A stale event observed mid-write must not discard the final marker.
+        #[cfg(windows)]
+        if sequence != crate::infra::platform::sequence_number() {
+            return true;
+        }
+        if !matched || !cfg!(windows) {
+            *expected = None;
+        }
+        matched
     }
 
     pub fn stop(&self) {
@@ -71,7 +100,7 @@ impl Watcher {
         let (tx, rx) = mpsc::channel();
         let handle = WatcherHandle {
             running: Arc::new(AtomicBool::new(true)),
-            self_write: Arc::new(AtomicU32::new(0)),
+            self_write: Arc::new(Mutex::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
         };
 
@@ -118,11 +147,7 @@ fn spawn_loop(tx: Sender<ClipboardChanged>, handle: WatcherHandle) -> crate::err
                             return;
                         }
                         let sequence = crate::infra::platform::sequence_number();
-                        let expected = handle.self_write.load(Ordering::SeqCst);
-
-                        // Ignore the echo of a write we made ourselves.
-                        if expected != 0 && sequence <= expected {
-                            handle.self_write.store(0, Ordering::SeqCst);
+                        if handle.is_echo(sequence) {
                             return;
                         }
                         let _ = tx.send(ClipboardChanged { sequence });
@@ -296,11 +321,7 @@ fn run_x11_xfixes_loop(tx: Sender<ClipboardChanged>, handle: WatcherHandle) -> R
                 }
 
                 let seq = crate::infra::platform::linux::bump_sequence_number();
-                let expected = handle.self_write.load(Ordering::SeqCst);
-
-                // Echo suppression
-                if expected != 0 && seq <= expected {
-                    handle.self_write.store(0, Ordering::SeqCst);
+                if handle.is_echo(seq) {
                     continue;
                 }
 
@@ -364,10 +385,7 @@ fn run_wayland_loop(tx: Sender<ClipboardChanged>, handle: WatcherHandle) {
 
         last_hash = current_content;
         let seq = crate::infra::platform::linux::bump_sequence_number();
-        let expected = handle.self_write.load(Ordering::SeqCst);
-
-        if expected != 0 && seq <= expected {
-            handle.self_write.store(0, Ordering::SeqCst);
+        if handle.is_echo(seq) {
             continue;
         }
 
@@ -419,10 +437,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unsuccessful_write_does_not_eat_the_next_clipboard_event() {
+        let handle = WatcherHandle {
+            running: Arc::new(AtomicBool::new(true)),
+            self_write: Arc::new(Mutex::new(None)),
+            paused: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(handle.write_clipboard(|| Err(crate::error::Error::NotFound)).is_err());
+        assert_eq!(*handle.self_write.lock(), None);
+        let seq = crate::infra::platform::sequence_number();
+        assert!(!handle.is_echo(seq));
+        *handle.self_write.lock() = Some(seq);
+        assert!(handle.is_echo(seq));
+        handle.set_paused(true);
+        assert_eq!(*handle.self_write.lock(), None);
+    }
+
+    #[test]
     fn handle_tracks_pause_state() {
         let handle = WatcherHandle {
             running: Arc::new(AtomicBool::new(true)),
-            self_write: Arc::new(AtomicU32::new(0)),
+            self_write: Arc::new(Mutex::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
         };
         assert!(!handle.is_paused());

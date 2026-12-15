@@ -157,16 +157,28 @@ export function highlightParts(
   const term = needle.trim();
   if (!term) return [{ text, hit: false }];
 
-  // Search terms are user input, so escape before building the pattern.
-  const escaped = term
-    .split(/\s+/)
+  // Keep the original display text. Permit the same common Persian
+  // keyboard variants on either side of the match, but never mark exclusions.
+  const positive = Array.from(term.matchAll(/([!-]?)"([^"]+)"|[^\s\u200c]+/gu))
+    .flatMap((match) => {
+      if (match[2] !== undefined) return match[1] ? [] : [match[2]];
+      return /^[!-]\p{L}/u.test(match[0]) ? [] : [match[0]];
+    })
+    .filter((value) => value.length <= 256)
+    .slice(0, 24)
+    .sort((a, b) => b.length - a.length);
+  const variants = (value: string) => value
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/[کك]/g, "[کك]")
+    .replace(/[یي]/g, "[یي]");
+  const escaped = positive
+    .map((value) => value.trim().split(/[\s\u200c]+/u).filter(Boolean).map(variants).join("[\\s\\u200c]+"))
     .filter(Boolean)
-    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     .join("|");
   if (!escaped) return [{ text, hit: false }];
 
   const parts: Array<{ text: string; hit: boolean }> = [];
-  const regex = new RegExp(`(${escaped})`, "gi");
+  const regex = new RegExp(`(${escaped})`, "giu");
   let last = 0;
 
   for (const match of text.matchAll(regex)) {
